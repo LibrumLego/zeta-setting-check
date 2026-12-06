@@ -663,3 +663,15 @@ test('대화 속 호칭 약속은 2회 미만이어도 추천 맨 위에 표시�
     ['호칭 정선아→지민: 별빛', true]
   ]);
 });
+
+test('등장 금지 인물이 AI인물이나 관계에 등록돼 화자 라벨로 소비돼도 첫 발화 블록에서 모순 의심을 잡는다', () => {
+  const rules = parseSettings('플레이어: 지민\nAI인물: 도하나, 권세훈\n등장금지: 권세훈').items;
+  const blocks = splitBlocks('지민\n권세훈 선배한테 인사하자.\n권세훈\n손을 들어 웃었다.\n잘 지냈어?\n도하나\n응.\n권세훈\n먼저 갈게.');
+  const rows = check(blocks, rules).results;
+  assert.deepEqual(suspects(rows).map(({index, reason, evidence}) =>
+    [index, reason, evidence.map(({index: hitIndex, snippet}) => [hitIndex, snippet])]), [
+    [3, '등장 금지 인물이 말함', [[2, '권세훈']]],
+    [8, '등장 금지 인물이 말함', [[7, '권세훈']]]
+  ]);
+  assert.equal(correctionText(suspects(rows)[0]), '(설정 확인: 권세훈은 이 이야기에 다시 등장하지 않아요.)');
+});

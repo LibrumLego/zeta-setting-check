@@ -279,18 +279,22 @@ function activeItems(items, disabled) {
 
 function prepareBlocks(messages, cast, indexTerms = false) {
   let speakerLabel;
+  let speakerLabelIndex;
   return (messages ?? []).map((message, index) => {
     const block = prepare(message, index, indexTerms);
     const name = block.text.trim().normalize('NFC');
     const tracksSpeaker = indexTerms || block.role === 'ai' || cast.players.has(name);
     if (tracksSpeaker && cast.names.has(name)) {
       speakerLabel = name;
+      speakerLabelIndex = index;
       block.isSpeakerLabel = true;
     } else {
       block.speakerLabel = speakerLabel;
+      block.speakerLabelIndex = speakerLabelIndex;
       if (tracksSpeaker && (indexTerms || !standaloneTitle.test(name)) &&
           looksLikeUnregisteredLabel(name, cast.names)) {
         speakerLabel = name;
+        speakerLabelIndex = index;
         block.isNameLikeLine = true;
       }
     }
@@ -325,20 +329,25 @@ export function check(messages, items = [], {disabled = []} = {}) {
       (firstLabel.adjacent === false || /\S[ \t]+\S/u.test(block.text)) && !/[,，:：.!?…。！？“”"‘’]/u.test(block.text)));
   const results = [];
   for (const rule of active.filter(item => ['avoid', 'expect', 'address', 'relation'].includes(item.kind))) {
+    const reportedLabels = new Set();
     for (const block of blocks) {
       if (block.role === 'user' || block.isSpeakerLabel) continue;
       let labelledPlayer = false;
+      let blockSpeaker = '';
       if (rule.kind === 'avoid' || rule.kind === 'relation' || rule.kind === 'address') {
-        const speaker = block.speaker || prefixPattern.exec(block.dialogue)?.[1] ||
-          (!block.isNameLikeLine && block.speakerLabel);
-        labelledPlayer = cast.players.has(identify(speaker, cast).name);
+        blockSpeaker = block.speaker || prefixPattern.exec(block.dialogue)?.[1] ||
+          (!block.isNameLikeLine && block.speakerLabel) || '';
+        labelledPlayer = cast.players.has(identify(blockSpeaker, cast).name);
         if (labelledPlayer && (rule.kind !== 'avoid' || !narration[block.index])) continue;
       }
       const prior = blocks[block.index - 1];
       const previous = prior?.isSpeakerLabel ? undefined : prior;
       const add = (status, reason, ...hits) => {
-        const evidence = hits.map(({term, start, end}) => ({index: block.index, term, start, end,
-          snippet: block.text.slice(start, end)}));
+        const evidence = hits.map(({index: hitIndex, term, start, end, snippet}) => {
+          const target = blocks[hitIndex ?? block.index];
+          return {index: hitIndex ?? block.index, term, start, end,
+            snippet: snippet ?? target.text.slice(start, end)};
+        });
         results.push({...rule, index: block.index, status, reason, evidence});
       };
       if (block.role !== 'ai') {
@@ -348,8 +357,28 @@ export function check(messages, items = [], {disabled = []} = {}) {
       if (rule.kind === 'avoid' || rule.kind === 'relation') {
         const hits = findTerms(block.view, rule.kind === 'avoid' ? rule.terms : rule.forbidden);
         if (rule.kind === 'avoid') {
+          let spokeForbidden = false;
+          if (!labelledPlayer && blockSpeaker) {
+            const speakerName = identify(blockSpeaker, cast).name ??
+              (block.speaker ? block.speaker.trim().normalize('NFC') : '');
+            const matched = rule.terms.find(term => term === speakerName);
+            const fromPrefix = !block.speaker && Boolean(prefixPattern.exec(block.dialogue)?.[1]);
+            const fromLabel = !block.speaker && !fromPrefix &&
+              Number.isInteger(block.speakerLabelIndex) && blocks[block.speakerLabelIndex]?.isSpeakerLabel;
+            if (matched && !(fromPrefix && hits.some(hit => hit.term === matched)) &&
+                (!fromLabel || !reportedLabels.has(block.speakerLabelIndex))) {
+              if (fromLabel) reportedLabels.add(block.speakerLabelIndex);
+              const labelBlock = fromLabel ? blocks[block.speakerLabelIndex] : null;
+              const labelHit = labelBlock ? findTerms(labelBlock.view, [block.speakerLabel])[0] : null;
+              add('suspect', '등장 금지 인물이 말함', labelHit
+                ? {index: labelBlock.index, term: matched, start: labelHit.start, end: labelHit.end,
+                  snippet: labelBlock.text.slice(labelHit.start, labelHit.end)}
+                : {index: block.index, term: matched, start: 0, end: 0, snippet: matched});
+              spokeForbidden = true;
+            }
+          }
           // A player label alone does not establish an AI turn for a no-match card.
-          if (!hits.length && !labelledPlayer) add('clear', '등장 금지 표현 미검출');
+          if (!hits.length && !spokeForbidden && !labelledPlayer) add('clear', '등장 금지 표현 미검출');
           for (const hit of hits) add('suspect', '등장 금지 표현 발견', hit);
           continue;
         }
