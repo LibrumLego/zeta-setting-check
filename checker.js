@@ -83,6 +83,7 @@ function quoteRanges(text) {
 }
 
 const prefixPattern = /^\s*([\p{L}\p{N}_· -]+?)(?:\s*→\s*([\p{L}\p{N}_· -]+?))?\s*[:：]\s*/u;
+const precedingWord = /([\p{L}\p{M}\p{N}_·-]+)\s+$/u;
 const speakerVerb = /(?:말했|말하였|말하며|말한다|외쳤|외치며|불렀|부르며|물었|묻는다|대답했|대답한다|속삭였)/u;
 function subjectsIn(sentence) {
   return [...sentence.matchAll(/(?:^|[\s,])([\p{L}\p{N}_·]+?)(?:이|가|은|는)(?=\s)/gu)];
@@ -136,7 +137,8 @@ function direction(block, context, rule, cast) {
   const precedingLabel = context.preceding.endsWith(':') || context.preceding.endsWith('：');
   const prefix = localPrefix ?? (!said ? prefixPattern.exec(block.dialogue) ??
     (precedingLabel ? prefixPattern.exec(context.preceding) : null) : null);
-  const speakerRaw = block.speaker || prefix?.[1] || said?.speaker;
+  const standalone = !block.speaker && !prefix && !said && block.speakerLabel;
+  const speakerRaw = block.speaker || prefix?.[1] || standalone || said?.speaker;
   const speaker = identify(speakerRaw, cast);
   if (speaker.reason) return ['hold', speaker.reason];
   if (!speaker.name && context.range) {
@@ -151,12 +153,16 @@ function direction(block, context, rule, cast) {
   if (!speaker.name && cast.ai.size === 1) speaker.name = [...cast.ai][0];
   if (!speaker.name) return ['hold', '화자 불명'];
   if (speaker.name !== rule.speaker) return ['clear', '다른 화자'];
-  const listenerRaw = block.listener || prefix?.[2] || (!localPrefix ? said?.listener : '');
+  const namedListener = standalone && precedingWord.exec(context.clause.normalize('NFC'))?.[1];
+  const attributedListener = !localPrefix && (!standalone || identify(said?.speaker, cast).name === speaker.name)
+    ? said?.listener : '';
+  const listenerRaw = block.listener || prefix?.[2] ||
+    (cast.names.has(namedListener) ? namedListener : '') || attributedListener;
   const listener = identify(listenerRaw, cast);
   if (listener.reason) return ['hold', listener.reason];
   const targets = cast.listeners.get(speaker.name);
-  if (!listener.name && cast.ai.size === 1 && cast.ai.has(speaker.name) && targets?.size === 1) {
-    listener.name = [...targets][0]; // 설정된 일대일 대화에서만 청자를 보완한다.
+  if (!listener.name && targets?.size === 1 && (standalone || (cast.ai.size === 1 && cast.ai.has(speaker.name)))) {
+    listener.name = [...targets][0]; // 이 화자에게 설정된 청자가 한 명일 때만 보완한다.
   }
   if (!listener.name) return ['hold', '청자 불명'];
   return listener.name === rule.listener ? null : ['clear', '다른 청자'];
@@ -204,7 +210,7 @@ function pluralMention({clause, surfaceRight, pluralWithParticle}) {
 
 function qualifiedMention({clause, surfaceRight}, cast) {
   const left = clause.normalize('NFC');
-  const modifier = /([\p{L}\p{M}\p{N}_·-]+)\s+$/u.exec(left)?.[1];
+  const modifier = precedingWord.exec(left)?.[1];
   if (/^(?:그|저|이|옆집|앞집|뒷집|윗집|아랫집|건넛집)$/u.test(modifier)) return true;
   const named = cast.names.has(modifier);
   if (named && /^\s*(?:나|나야|나는|내가)(?=[\s,，、])/u.test(left.replace(prefixPattern, ''))) return true;
@@ -242,17 +248,41 @@ function prepare(block, index) {
 }
 
 const addressTopic = /호칭|부르는\s*(?:말|법)|(?:뭐|무엇|어떻게)(?:라(?:고|는)?)?\s*(?:부르|부를|불러|불렀)/u;
+const correctionGap = /^[\t ,.，。]+아니(?:지)?[\t ,.，。]+$/u;
+const bareName = /^(?=.{1,10}$)\p{L}[\p{L}\p{N}]*(?: \p{L}[\p{L}\p{N}]*)?$/u;
+const attachedParticle = /(?:에게(?:서)?|한테(?:서)?|께서|에서|으로|이랑|처럼|보다|부터|까지|[이가은는의을를와과도만])$/u;
+
+function looksLikeUnregisteredLabel(name, names) {
+  if (!bareName.test(name) || attachedParticle.test(name)) return false;
+  for (let end = 1; end < name.length; end++) {
+    if (names.has(name.slice(0, end)) && nominalEnding.test(name.slice(end))) return false;
+  }
+  return true;
+}
 
 export function check(messages, items = [], {disabled = []} = {}) {
   const inactive = new Set(disabled);
   const active = items.filter(item => !inactive.has(item.id));
   const cast = buildCast(active);
-  const blocks = (messages ?? []).map(prepare);
+  let speakerLabel;
+  const blocks = (messages ?? []).map((message, index) => {
+    const block = prepare(message, index);
+    const name = block.text.trim().normalize('NFC');
+    if (cast.names.has(name)) {
+      speakerLabel = name;
+      block.isSpeakerLabel = true;
+    } else {
+      block.speakerLabel = speakerLabel;
+      if (looksLikeUnregisteredLabel(name, cast.names)) speakerLabel = name;
+    }
+    return block;
+  });
   const results = [];
   for (const rule of active.filter(item => ['avoid', 'expect', 'address'].includes(item.kind))) {
     for (const block of blocks) {
-      if (block.role === 'user') continue;
-      const previous = blocks[block.index - 1];
+      if (block.role === 'user' || block.isSpeakerLabel) continue;
+      const prior = blocks[block.index - 1];
+      const previous = prior?.isSpeakerLabel ? undefined : prior;
       const add = (status, reason, hit) => {
         const evidence = hit ? [{index: block.index, ...hit, snippet: block.text.slice(hit.start, hit.end)}] : [];
         results.push({...rule, index: block.index, status, reason, evidence});
@@ -281,21 +311,33 @@ export function check(messages, items = [], {disabled = []} = {}) {
           (previous?.role === 'user' && block.adjacent !== false && addressTopic.test(previous.text)))) {
         add('hold', '기대 표현 미확인');
       }
-      for (const hit of hits) {
+      for (const [index, hit] of hits.entries()) {
         const {uncertainBoundary, pluralWithParticle, ...evidence} = hit;
         if (uncertainBoundary) {
           add('hold', '어절 경계 불명', evidence);
           continue;
         }
-        const context = nearHit(block, hit, previous, blocks[block.index + 1]);
+        const next = blocks[block.index + 1];
+        const nextSpeech = next?.isSpeakerLabel ? undefined : next;
+        const context = nearHit(block, hit, previous, nextSpeech);
         const [status, reason] = addressVerdict(block, context, rule, cast, rule.forbidden.includes(evidence.term));
+        const correction = hits[index + 1];
+        if (status === 'suspect' && correction && !correction.uncertainBoundary &&
+            rule.terms.includes(correction.term) && correctionGap.test(block.text.slice(hit.end, correction.start))) {
+          const corrected = nearHit(block, correction, previous, nextSpeech);
+          const [, correctedReason] = addressVerdict(block, corrected, rule, cast, false);
+          if (correctedReason === '기대 호칭 발견') {
+            add('hold', '자기 정정', evidence);
+            continue;
+          }
+        }
         add(status, reason, evidence);
       }
     }
   }
   const count = value => results.filter(row => row.status === value).length;
   return {results, summary: {total: results.length, suspect: count('suspect'), hold: count('hold'),
-    clear: count('clear'), aiMessages: blocks.filter(block => block.role === 'ai').length}};
+    clear: count('clear'), aiMessages: blocks.filter(block => block.role === 'ai' && !block.isSpeakerLabel).length}};
 }
 
 // 기존 텍스트 요약 호출용. 팝업의 리포트 기능은 2일차 범위다.
