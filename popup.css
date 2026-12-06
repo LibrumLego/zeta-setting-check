@@ -1,0 +1,37 @@
+@charset "UTF-8";
+:root {color-scheme:light dark; --bg:#faf9f5; --panel:#fff; --ink:#25241f; --line:#d8d6cb; --muted:#5d5e54; --accent:#235649; --mark:#fff0ae;}
+@media (prefers-color-scheme:dark) {
+  :root {--bg:#20231f; --panel:#292d28; --ink:#f2f1e8; --line:#53594d; --muted:#c0c2b7; --accent:#a3d6c0; --mark:#574c19;}
+}
+* {box-sizing:border-box}
+body {margin:0; width:410px; background:var(--bg); color:var(--ink); font:14px/1.55 "Malgun Gothic",system-ui,sans-serif}
+header,main {padding:14px 18px}
+header {border-bottom:2px solid var(--accent)}
+main {padding-top:0}
+h1 {font-size:20px; margin:0; letter-spacing:-.04em}
+h2 {font-size:16px; margin:0 0 8px}
+section {padding:14px 0; border-bottom:1px solid var(--line)}
+label,summary,small {color:var(--muted)}
+summary {cursor:pointer}
+input,select,textarea,button {font:inherit; color:inherit; background:var(--panel); border:1px solid var(--line); border-radius:5px; padding:5px 8px}
+textarea,select {width:100%}
+textarea {resize:vertical; display:block}
+button {cursor:pointer}
+button:disabled {opacity:.55; cursor:default}
+:focus-visible {outline:2px solid var(--accent); outline-offset:2px}
+.primary,button[aria-pressed=true] {background:var(--accent); color:var(--bg)}
+.row {display:flex; align-items:center; flex-wrap:wrap; gap:5px; margin:6px 0}
+.row input {flex:1; min-width:75px}
+.stack {display:grid; gap:5px; margin:8px 0}
+.item,article {padding:8px 10px; border:1px solid var(--line); border-radius:5px; background:var(--panel); overflow-wrap:anywhere}
+.item label {color:var(--ink)}
+.item p,article p {margin:4px 0; white-space:pre-wrap}
+article {margin:7px 0; border-left-width:3px}
+article[data-verdict=suspect] {border-left-color:#b64730}
+article[data-verdict=hold] {border-left-color:#aa751d}
+mark {background:var(--mark); color:var(--ink); font-weight:700}
+.error {white-space:pre-line; color:#af452d}
+.error:empty,#status:empty {display:none}
+#status {color:var(--accent)}
+.plot select {margin:3px 0 5px}
+small {display:block}

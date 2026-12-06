@@ -1,0 +1,9 @@
+{
+  "manifest_version": 3,
+  "name": "설정 반영 점검기 for zeta",
+  "version": "0.1.0",
+  "description": "플롯 설정을 등록하고 선택한 대화에서 어긋난 표현과 그 근거를 확인합니다.",
+  "permissions": ["storage", "contextMenus", "activeTab", "scripting"],
+  "background": {"service_worker": "background.js", "type": "module"},
+  "action": {"default_popup": "popup.html", "default_title": "설정 반영 점검기"}
+}

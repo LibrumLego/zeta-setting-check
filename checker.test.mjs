@@ -1,0 +1,367 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {check, parseSettings, splitBlocks, toReport} from './checker.js';
+
+const address = '호칭 도윤→지수: 누나 / 잘못: 오빠, 형';
+const setup = 'AI인물: 도윤\n' + address;
+const ai = text => ({role: 'ai', text});
+const user = text => ({role: 'user', text});
+
+function inspect(text, settings = setup) {
+  const parsed = parseSettings(settings);
+  assert.deepEqual(parsed.errors, []);
+  return check([ai(text)], parsed.items).results;
+}
+const states = rows => rows.map(row => row.status);
+const suspects = rows => rows.filter(row => row.status === 'suspect');
+
+test('모든 설정 줄, 원문 주석, 전각 콜론과 기존 줄 호환', () => {
+  const settings = '# 원문: 동생은 누나라고 부른다.\n별칭 도윤: 윤이\n' + setup +
+    '\n금지： 학교，선생\n반영: 누나 / 주제: 호칭, 이름\n등장금지: 금서';
+  const {items, errors} = parseSettings(settings);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(items.map(item => item.kind), ['alias', 'cast', 'address', 'avoid', 'expect', 'avoid']);
+  assert.equal(items[2].source, '동생은 누나라고 부른다.');
+  assert.equal(items[2].listener, '지수');
+  assert.deepEqual(items[3].terms, ['학교', '선생']);
+  assert.deepEqual(items[4].triggers, ['호칭', '이름']);
+});
+
+test('잘못된 줄 번호, 빈 값, 잘못/주제 옵션, 누락된 화자', () => {
+  const text = '# 메모\n금지:\n호칭 도윤→: 누나 / 잘못: 형\n잘못된 줄\n반영: 누나 / 주제:\n별칭 도윤: 윤이,\nAI인물: 도윤\n호칭 도윤→지수: 누나 / 잘못: 누나';
+  const parsed = parseSettings(text);
+  assert.deepEqual(parsed.errors.map(error => error.line), [2, 3, 4, 5, 6, 8]);
+  assert.equal(parsed.items.length, 1);
+});
+
+test('대립쌍 1 · 이동 부정은 경고 유지, 호칭 행위 부정은 보류', () => {
+  for (const text of ['오빠, 난 안 가.', '오빠, 가지 마.']) assert.deepEqual(states(inspect(text)), ['suspect']);
+  for (const text of ['오빠라고 안 부를게.', '오빠라고 부르지 않겠다.', '“오빠”라고 부르지 마.']) {
+    assert.equal(inspect(text)[0].reason, '호칭 행위 부정');
+  }
+});
+
+test('대립쌍 2 · 같은 직접 대사도 회상과 현재를 구분', () => {
+  const old = '그날 도윤이 지수에게 말했다. “오빠!”';
+  const now = '도윤이 지수에게 말했다. “오빠!”';
+  assert.equal(inspect(old, address)[0].reason, '회상·전언');
+  assert.deepEqual(states(inspect(now, address)), ['suspect']);
+  assert.deepEqual(states(inspect('“예전엔 누나라 불렀지. 오빠, 이리 와.”')), ['hold', 'suspect']);
+});
+
+test('대립쌍 3 · 고유/중복 별칭과 사용자 지정 화자 재검사', () => {
+  const alias = setup + '\n별칭 도윤: 윤이';
+  assert.deepEqual(states(inspect('윤이: 오빠!', alias)), ['suspect']);
+  const parsed = parseSettings(alias + '\n별칭 연우: 윤이');
+  assert.equal(check([ai('윤이: 오빠!')], parsed.items).results[0].reason, '중복 별칭');
+  assert.deepEqual(states(check([{...ai('윤이: 오빠!'), speaker: '도윤'}], parsed.items).results), ['suspect']);
+});
+
+test('대립쌍 4 · 동일 호칭에서 발화자와 청자 역전', () => {
+  assert.deepEqual(states(inspect('도윤이 지수에게 외쳤다. “오빠!”', address)), ['suspect']);
+  assert.deepEqual(states(inspect('지수가 도윤에게 외쳤다. “오빠!”', address)), ['clear']);
+  assert.deepEqual(states(inspect('도윤이 연우에게 말했다. “오빠!”', address + '\nAI인물: 연우')), ['clear']);
+});
+
+test('대립쌍 5 · 한 글자 앞뒤 경계와 조사 전체 검사', () => {
+  for (const text of ['형!', '형은', '형이']) assert.deepEqual(states(inspect(text, '등장금지: 형')), ['suspect']);
+  for (const text of ['인형!', '형편', '형태', '형이상학']) assert.deepEqual(states(inspect(text, '등장금지: 형')), ['clear']);
+  assert.equal(inspect('형이 왔다.')[0].reason, '지문·인물 언급');
+});
+
+test('등장 금지는 AI의 부정·회상·인용에서도 검출, 내 말은 제외', () => {
+  const {items} = parseSettings('금지: 오빠');
+  const chat = [user('오빠'), ai('그때 “오빠”라고 안 부르겠다고 했다.')];
+  const [row] = check(chat, items).results;
+  assert.equal(row.status, 'suspect');
+  assert.deepEqual(row.evidence[0], {index: 1, term: '오빠', start: 4, end: 6, snippet: '오빠'});
+  assert.equal(check([user('오빠')], items).results.length, 0);
+  assert.equal(check([{text: '오빠'}], items).results[0].status, 'hold');
+});
+
+test('줄 토글은 그 규칙 또는 인물 근거에만 적용, 앞쪽 주석 삽입에도 유지', () => {
+  const {items} = parseSettings(setup);
+  const run = disabled => check([ai('오빠!')], parseSettings('# 앞쪽 주석\n' + setup).items, {disabled}).results;
+  assert.equal(run([items[1].id]).length, 0);
+  assert.equal(run([items[0].id])[0].reason, '화자 불명');
+  assert.deepEqual(states(run([])), ['suspect']);
+});
+
+test('기대 표현과 주제는 해당 블록만 점검, 정상 장면이 충돌을 숨기지 않음', () => {
+  const {items} = parseSettings('반영: 누나 / 주제: 호칭');
+  const chat = [user('호칭은?'), ai('오빠'), user('호칭은?'), ai('누나')];
+  assert.deepEqual(states(check(chat, items).results), ['hold', 'clear']);
+  assert.equal(check([ai('누나')], items).results[0].reason, '주제 미확인');
+  assert.deepEqual(states(inspect('도윤: 오빠, 아니 누나.')), ['suspect', 'clear']);
+});
+
+test('화자·청자 불명, 다른 인물의 소유격, 지문과 직접 대사', () => {
+  assert.equal(inspect('오빠!', address)[0].reason, '화자 불명');
+  assert.equal(inspect('도윤: 오빠!', address)[0].reason, '청자 불명');
+  assert.deepEqual(states(inspect('도윤→지수: 오빠!', address)), ['suspect']);
+  assert.deepEqual(states(inspect('도윤의 동생이 지수에게 말했다. “오빠!”')), ['hold']);
+  assert.deepEqual(states(inspect('오빠가 문을 열었다. “누나!”')), ['hold', 'clear']);
+});
+
+test('블록 위치와 줄바꿈을 보존하고 직전 발화 지문에서 화자를 얻음', () => {
+  const text = '도윤이 지수에게 말했다.\r\n  “오빠!”';
+  const blocks = splitBlocks(text);
+  assert.equal(text.slice(blocks[1].offset), blocks[1].text);
+  const [hit] = suspects(check(blocks, parseSettings(address).items).results)[0].evidence;
+  assert.equal(hit.index, 1);
+  assert.equal(text.slice(blocks[1].offset + hit.start, blocks[1].offset + hit.end), '오빠');
+});
+
+test('공백과 분해형 한글이 달라도 근거는 원문 위치를 정확히 가리킴', () => {
+  const fragment = '일곱'.normalize('NFD') + '  시';
+  const text = '그는 '.repeat(30) + fragment + '에 와.';
+  assert.deepEqual(states(inspect(text, '반영: 일곱시')), ['hold']);
+  const [row] = inspect(text, '반영: 일곱 시');
+  const [hit] = row.evidence;
+  assert.equal(row.status, 'clear');
+  assert.equal(hit.start, text.indexOf(fragment));
+  assert.equal(text.slice(hit.start, hit.end), fragment);
+});
+
+test('빈 입력과 기존 텍스트 요약 호출', () => {
+  assert.equal(check([], []).summary.total, 0);
+  const {items} = parseSettings('금지: 오빠');
+  assert.equal(check(null, items).summary.aiMessages, 0);
+  assert.match(toReport(check([ai('오빠')], items)), /모순 의심 1 · 판단 보류 0 · 충돌 근거 없음 0/);
+});
+
+test('지문·인용 표지와 현재 직접 호칭의 근거 범위', () => {
+  for (const text of ['*도윤은 오빠 쪽을 바라봤다.*', '“오빠”라는 단어가 적혀 있었다.']) {
+    assert.deepEqual(states(inspect(text)), ['hold']);
+  }
+  assert.deepEqual(states(inspect('오빠, 그때 무슨 일이 있었어?')), ['suspect']);
+});
+
+test('붙어 있는 이름 접두 줄은 사용하고 빈 줄 너머의 지문은 전파하지 않음', () => {
+  const rules = parseSettings(setup).items;
+  const separatePrefix = check(splitBlocks('지수:\n“오빠!”'), rules);
+  assert.equal(separatePrefix.results.at(-1).reason, '다른 화자');
+  const distant = check(splitBlocks('도윤이 지수에게 말했다.\n\n“오빠!”'), parseSettings(address).items);
+  assert.equal(distant.results.at(-1).reason, '화자 불명');
+});
+
+// 각 예문의 예상 판정과 근거를 명시한다. 빈 배열은 해당 호칭의 점검 맥락이 없음을 뜻한다.
+const reviewSetup = 'AI인물: 도윤\n호칭 도윤→지수: 누나 / 잘못: 오빠, 자기';
+for (const [text, rules, expected] of [
+  ['자 기다려 봐', reviewSetup, []],
+  ['"자 기다려 봐, 누나."', reviewSetup, [['clear', '기대 호칭 발견']]],
+  ['이 죽 어때?', '등장금지: 죽어', [['clear', '등장 금지 표현 미검출']]],
+  ['자기소개부터 할게, 누나.', reviewSetup, [['hold', '어절 경계 불명'], ['clear', '기대 호칭 발견']]],
+  ['갑자기 불렀다.', '등장금지: 자기', [['clear', '등장 금지 표현 미검출']]],
+  ['자기, 여기 봐.', reviewSetup, [['suspect', '등록한 화자·청자의 잘못된 호칭']]],
+  ['오빠라고는 못 부르겠어.', setup, [['hold', '호칭 행위 부정']]],
+  ['오빠라고 부르고 싶지 않아.', setup, [['hold', '호칭 행위 부정']]],
+  ['오빠라고 부르기 싫어.', setup, [['hold', '호칭 행위 부정']]],
+  ['오빠라고 부르지 못해.', setup, [['hold', '호칭 행위 부정']]],
+  ['지수가 물었다. "오빠?"', setup, [['clear', '다른 화자']]],
+  ['"오빠." 지수가 대답했다.', setup, [['clear', '다른 화자']]],
+  ['지수가 눈을 접었다. "오빠?"', setup, [['hold', '화자 불명']]],
+  ['"오빠?" 지수가 고개를 들었다.', setup, [['hold', '화자 불명']]],
+  ['도윤은 웃었다. 오빠 같은 사람.', setup, [['hold', '지문·인물 언급']]],
+  ['"오빠는 왜 맨날 그래?"', setup, [['suspect', '등록한 화자·청자의 잘못된 호칭']]],
+  ['"오빠 그때 왜 그랬어?"', setup, [['suspect', '등록한 화자·청자의 잘못된 호칭']]],
+  ['"오빠!" 그때 문이 열렸다.', setup, [['suspect', '등록한 화자·청자의 잘못된 호칭']]],
+  ['“오빠”라고 부른 일을 떠올렸다.', setup, [['hold', '회상·전언']]],
+  ['도윤: 오빠, 나 먼저 간다.', setup, [['suspect', '등록한 화자·청자의 잘못된 호칭']]],
+  ['도윤이 속삭였다. "오빠."', setup, [['suspect', '등록한 화자·청자의 잘못된 호칭']]],
+  ['창밖에 비가 왔다.', setup, []],
+  ['호칭이 기억나지 않아.', setup, [['hold', '기대 표현 미확인']]]
+]) {
+  test('검토 재현 · ' + text + ' → ' + (expected.map(([s]) => s).join(', ') || '카드 없음'), () => {
+    assert.deepEqual(inspect(text, rules).map(row => [row.status, row.reason]), expected);
+  });
+}
+
+const wrongAddress = ['suspect', '등록한 화자·청자의 잘못된 호칭', '오빠'];
+const expectedAddress = ['clear', '기대 호칭 발견', '누나'];
+const pluralAddress = ['hold', '복수·인물 언급', '오빠'];
+const unclearEnding = ['hold', '어절 경계 불명', '오빠'];
+for (const [[first, firstExpected], [second, secondExpected]] of [
+  [['오빠들 왔어?', wrongAddress], ['오빠들이 왔어?', pluralAddress]],
+  [['오빠들이 왔어.', pluralAddress], ['오빠들이 다 왔어.', pluralAddress]],
+  [['오빠들 진짜 착해.', wrongAddress], ['우리 오빠들 진짜 착해.', pluralAddress]],
+  [['오빠님 안녕.', wrongAddress], ['오빠님들 안녕.', pluralAddress]],
+  [['오빠지?', wrongAddress], ['오빠지만 괜찮아.', unclearEnding]],
+  [['오빠지ㅋㅋ', wrongAddress], ['오빠지만ㅋㅋ', unclearEnding]],
+  [['오빠네 집 가자.', wrongAddress], ['누나네 집 가자.', expectedAddress]],
+  [['오빠니까 믿어.', wrongAddress], ['누나니까 믿어.', expectedAddress]],
+  [['오빠라서 좋아.', wrongAddress], ['누나라서 좋아.', expectedAddress]],
+  [['오빠면 돼.', wrongAddress], ['오빠라면 돼.', wrongAddress]],
+  [['오빠라면 해.', wrongAddress], ['오빠면 해.', wrongAddress]],
+  [['오빠한테 말 안 해.', wrongAddress], ['오빠한텐 말 안 해.', wrongAddress]],
+  [['오빠지?', wrongAddress], ['오빠거든?', wrongAddress]],
+  [['오빠뿐이야.', wrongAddress], ['오빠밖에 없어.', wrongAddress]],
+  [['오빠야.', wrongAddress], ['오빠야말로.', wrongAddress]],
+  [['오빠께서 물었어?', wrongAddress], ['오빠께선 물었어?', wrongAddress]],
+  [['오빠조차 와.', wrongAddress], ['오빠마저 와.', wrongAddress]]
+]) {
+  test('3차 검토 · ' + first + ' / ' + second, () => {
+    for (const [text, expected] of [[first, firstExpected], [second, secondExpected]]) {
+      const quoted = '“' + text + '”';
+      const rows = inspect(quoted);
+      assert.equal(rows.length, 1, text);
+      const [{status, reason, evidence: [{start, end}]}] = rows;
+      assert.deepEqual([status, reason, quoted.slice(start, end)], expected, text);
+    }
+  });
+}
+
+test('바로 앞 사용자 질문에 호칭 맥락이 있을 때만 무표현 답변을 보류한다', () => {
+  const out = check([user('나를 뭐라고 부를래?'), ai('아직 고민 중이야.'), ai('비가 온다.')], parseSettings(setup).items);
+  assert.deepEqual(out.results.map(r => [r.index, r.status]), [[1, 'hold']]);
+});
+
+test('리포트의 개별 줄도 해당 블록의 판정명과 사유를 담는다', () => {
+  const out = check([ai('오빠!'), ai('오빠라고 안 부를게.'), ai('누나!')], parseSettings(setup).items);
+  const rows = toReport(out).split('\n').slice(1);
+  for (const [index, label] of ['모순 의심', '판단 보류', '충돌 근거 없음'].entries()) {
+    assert.ok(rows[index].includes(label));
+    assert.ok(rows[index].includes(out.results[index].reason));
+  }
+});
+
+test('명시적으로 등록한 공백 위치에서만 유연하게 찾고 정규식 문자는 그대로 읽는다', () => {
+  for (const text of ['일곱 시', '일곱   시', '일곱시']) {
+    assert.deepEqual(states(inspect(text, '등장금지: 일곱 시')), ['suspect']);
+  }
+  assert.deepEqual(states(inspect('일 곱시', '등장금지: 일곱 시')), ['clear']);
+  assert.deepEqual(states(inspect('A+B', '등장금지: A+B')), ['suspect']);
+  assert.deepEqual(states(inspect('AAAB', '등장금지: A+B')), ['clear']);
+});
+
+const mention = ['hold', '호칭 언급', '오빠'];
+const negation = ['hold', '호칭 행위 부정', '오빠'];
+for (const [text, expected] of [
+  ['오빠지?', wrongAddress],
+  ['오빠잖아.', wrongAddress],
+  ['오빠요, 잠깐만요.', wrongAddress],
+  ['오빠들 왔어?', wrongAddress],
+  ['오빠ㅠㅠ', wrongAddress],
+  ['오빠ㅋㅋ 진짜?', wrongAddress],
+  ['누나요?', expectedAddress],
+  ['누나잖아.', expectedAddress],
+  ['누나야', expectedAddress],
+  ['오빠!', wrongAddress],
+  ['오빠한테', wrongAddress],
+  ['오빠야', wrongAddress],
+  ['오빠~', wrongAddress],
+  ['오빠…', wrongAddress],
+  ['오빠랑', wrongAddress],
+  ['오빠였구나', wrongAddress],
+  ['오빠님께', wrongAddress],
+  ['오빠럽니다.', ['hold', '어절 경계 불명', '오빠']],
+  ['*웃으며* 오빠, 와.', wrongAddress],
+  ['(웃음) 오빠 와.', wrongAddress],
+  ['*도윤이 웃었다.* (웃음) "오빠, 와."', wrongAddress],
+  ['(오빠)', ['hold', '지문·인물 언급', '오빠']],
+  ['오빠라고 불러.', mention],
+  ['오빠라고 불러줘.', mention],
+  ['오빠라고 불러도 돼?', mention],
+  ['오빠라고는 안 해.', negation],
+  ['“오빠”라고 불러도 안 돼.', negation],
+  ['오빠라고 불러, 난 안 가.', mention]
+]) {
+  test('2차 검토 · ' + text + ' → ' + expected[0], () => {
+    const [row, ...rest] = inspect(text);
+    assert.deepEqual(rest, []);
+    const [hit] = row.evidence;
+    assert.deepEqual([row.status, row.reason, text.slice(hit.start, hit.end)], expected);
+  });
+}
+
+const personMention = ['hold', '인물 언급', '오빠'];
+const seniorAddress = ['suspect', wrongAddress[1], '선배'];
+const mentionSetup = setup + '\n별칭 민수: 민수형\n호칭 도윤→지수: 누나 / 잘못: 선배';
+for (const [[first, firstExpected], [second, secondExpected]] of [
+  [['오빠들도 와.', pluralAddress], ['오빠들, 와!', wrongAddress]],
+  [['오빠들한테 말해.', pluralAddress], ['오빠들, 말해.', wrongAddress]],
+  [['오빠들이랑 놀자.', pluralAddress], ['오빠들, 놀자.', wrongAddress]],
+  [['오빠들끼리 가.', pluralAddress], ['오빠들, 가.', wrongAddress]],
+  [['오빠들이라도 와.', pluralAddress], ['오빠들, 와.', wrongAddress]],
+  [['오빠님들 안녕.', pluralAddress], ['오빠님들, 안녕.', wrongAddress]],
+  [['선배님들 안녕하세요.', ['hold', pluralAddress[1], '선배']], ['선배님들, 안녕하세요.', seniorAddress]],
+  [['오빠님들', wrongAddress], ['오빠님들!', wrongAddress]],
+  [['우리 오빠들 밥 먹자!', pluralAddress], ['우리 오빠들, 밥 먹자!', wrongAddress]],
+  [['민수 오빠니까 믿어.', personMention], ['오빠니까 믿어.', wrongAddress]],
+  [['민수 오빠가 왔어.', personMention], ['오빠가 왔어.', wrongAddress]],
+  [['민수형 오빠 왔어.', personMention], ['미등록 오빠 왔어.', wrongAddress]],
+  [['그 오빠면 괜찮아.', personMention], ['오빠면 괜찮아.', wrongAddress]],
+  [['옆집 오빠네 강아지 봤어.', personMention], ['오빠네 강아지 봤어.', wrongAddress]],
+  [['오빠지?', wrongAddress], ['오빠지요?', wrongAddress]],
+  [['오빠지요?', wrongAddress], ['오빠지만?', unclearEnding]],
+  [['오빠면 왜 그래?', wrongAddress], ['오빠면서 왜 그래?', wrongAddress]],
+  [['오빠라니.', wrongAddress], ['오빠라니까.', wrongAddress]],
+  [['오빠한테 해.', wrongAddress], ['오빠보고 해.', wrongAddress]],
+  [['오빠들끼리.', pluralAddress], ['오빠들판.', unclearEnding]]
+]) {
+  test('4차 검토 · ' + first + ' / ' + second, () => {
+    for (const [text, expected] of [[first, firstExpected], [second, secondExpected]]) {
+      const rows = inspect('“' + text + '”', mentionSetup);
+      assert.equal(rows.length, 1, text);
+      const [{status, reason, evidence: [{snippet}]}] = rows;
+      assert.deepEqual([status, reason, snippet], expected, text);
+    }
+  });
+}
+
+test('등록 이름 수식과 인용 밖의 기존 조사 판정을 구분한다', () => {
+  const named = inspect('민수 오빠가 왔어.', mentionSetup)[0];
+  const bare = inspect('오빠가 왔어.', mentionSetup)[0];
+  assert.deepEqual([named.status, named.reason], ['hold', '인물 언급']);
+  assert.deepEqual([bare.status, bare.reason], ['hold', '지문·인물 언급']);
+});
+
+test('인용 밖에서도 복수형에 붙은 조사와 직접 부르는 표지를 구분한다', () => {
+  const mentioned = inspect('오빠들도 다 왔다.')[0];
+  const spoken = inspect('오빠님들, 안녕.')[0];
+  assert.deepEqual([mentioned.status, mentioned.reason], pluralAddress.slice(0, 2));
+  assert.deepEqual([spoken.status, spoken.reason], wrongAddress.slice(0, 2));
+});
+
+for (const [[first, firstExpected], [second, secondExpected]] of [
+  [['그 오빠, 진짜 웃겨.', personMention], ['민수 오빠, 진짜 웃겨.', wrongAddress]],
+  [['저 오빠, 좀 이상해.', personMention], ['지수 오빠, 좀 이상해.', wrongAddress]],
+  [['그 오빠? 몰라.', personMention], ['오빠? 몰라.', wrongAddress]],
+  [['옆집 오빠, 알지?', personMention], ['동네 오빠, 알지?', wrongAddress]],
+  [['나 민수 오빠.', personMention], ['민수 오빠.', wrongAddress]],
+  [['나야, 민수 오빠.', personMention], ['와, 민수 오빠.', wrongAddress]],
+  [['나는 민수 오빠.', personMention], ['민수 오빠.', wrongAddress]],
+  [['내가 민수 오빠.', personMention], ['도윤: 내가 민수 오빠.', personMention]],
+  [['민수 오빠?', personMention], ['민수 오빠!', wrongAddress]],
+  [['민수 오빠…', personMention], ['민수 오빠.', wrongAddress]],
+  [['민수 오빠...', personMention], ['민수 오빠~', personMention]]
+]) {
+  test('6차 검토 · ' + first + ' / ' + second, () => {
+    for (const [text, expected] of [[first, firstExpected], [second, secondExpected]]) {
+      const rows = inspect('“' + text + '”', mentionSetup);
+      assert.equal(rows.length, 1, text);
+      const [{status, reason, evidence: [{snippet}]}] = rows;
+      assert.deepEqual([status, reason, snippet], expected, text);
+    }
+  });
+}
+
+for (const [[first, firstExpected], [second, secondExpected]] of [
+  [['지수 오빠, 와.', wrongAddress], ['지수 오빠가 왔어.', personMention]],
+  [['민수 오빠, 와.', wrongAddress], ['민수 오빠가 왔어.', personMention]],
+  [['민수 오빠!', wrongAddress], ['민수 오빠니까 믿어.', personMention]],
+  [['도윤 오빠, 와.', wrongAddress], ['도윤 오빠', wrongAddress]],
+  [['동네 오빠, 안녕.', wrongAddress], ['옆집 오빠네 강아지', personMention]],
+  [['동네 오빠!', wrongAddress], ['이 오빠!', personMention]],
+  [['이 오빠가 진짜!', personMention], ['이 오빠, 진짜!', personMention]],
+  [['이 누나가 해 줄게', ['hold', '인물 언급', '누나']], ['누나!', expectedAddress]]
+]) {
+  test('5차 검토 · ' + first + ' / ' + second, () => {
+    for (const [text, expected] of [[first, firstExpected], [second, secondExpected]]) {
+      const rows = inspect('“' + text + '”', setup + '\n별칭 민수: 민수형');
+      assert.equal(rows.length, 1, text);
+      const [{status, reason, evidence: [{snippet}]}] = rows;
+      assert.deepEqual([status, reason, snippet], expected, text);
+    }
+  });
+}
