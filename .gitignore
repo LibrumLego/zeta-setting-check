@@ -1,1 +1,9 @@
-node_modules/
+/node_modules/
+/C설계*.md
+/C토론*.md
+/C합의안.md
+/검토_*.md
+/구현보고_*.md
+/브리프_*.md
+/설계_*.md
+/토론_*.md
