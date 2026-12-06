@@ -15,6 +15,74 @@ function inspect(text, settings = setup) {
 const states = rows => rows.map(row => row.status);
 const suspects = rows => rows.filter(row => row.status === 'suspect');
 
+const roomAddress = '호칭 리베라→지민: 지민 씨 / 잘못: 오빠';
+for (const [name, opening, line, index, status, reason, snippet] of [
+  ['단독 라벨 뒤 위반', '리베라\n지민은 잠시 멈췄다.\n', '여기로 와요, 지민 오빠', 2,
+    'suspect', '등록한 화자·청자의 잘못된 호칭', '오빠'],
+  ['단독 라벨 뒤 정상 호칭', '리베라\n지민은 잠시 멈췄다.\n', '여기로 와요, 지민 씨', 2,
+    'clear', '기대 호칭 발견', '지민 씨'],
+  ['라벨 없음', '지민은 잠시 멈췄다.\n', '여기로 와요, 지민 오빠', 1, 'hold', '화자 불명', '오빠'],
+  ['미등록 이름 단독 줄', '볼드릭\n지민은 잠시 멈췄다.\n', '여기로 와요, 지민 오빠', 2,
+    'hold', '미등록 인물', '오빠']
+]) {
+  test(name, () => {
+    const blocks = splitBlocks(opening + line);
+    const [row, ...other] = check(blocks, parseSettings(roomAddress).items).results;
+    assert.deepEqual(other, []);
+    const [hit] = row.evidence;
+    assert.deepEqual([row.index, row.status, row.reason, blocks[index].text.slice(hit.start, hit.end)],
+      [index, status, reason, snippet]);
+  });
+}
+
+test('등록 별칭 라벨은 빈 줄과 지문을 지나 다음 이름형 줄까지 이어진다', () => {
+  const text = '  베라  \n\n지민은 오빠를 바라봤다.\n미등록\n오빠, 와요.\n볼드릭\n오빠, 이쪽.';
+  const rules = parseSettings(roomAddress + '\n별칭 리베라: 베라\nAI인물: 볼드릭, 리베라\n등장금지: 베라, 미등록').items;
+  const {results, summary} = check(splitBlocks(text), rules);
+  assert.deepEqual(results.filter(row => row.kind === 'address').map(({index, status, reason}) => [index, status, reason]), [
+    [1, 'hold', '지문·인물 언급'], [3, 'hold', '미등록 인물'], [5, 'clear', '다른 화자']
+  ]);
+  assert.deepEqual(suspects(results).filter(row => row.kind === 'avoid').map(row => row.evidence[0].snippet), ['미등록']);
+  assert.ok(results.every(row => row.index !== 0 && row.index !== 4));
+  assert.equal(summary.aiMessages, 4);
+});
+
+test('미등록 이름 줄은 앞의 라벨을 끊고 문장부호·조사가 붙은 줄은 유지한다', () => {
+  const rules = parseSettings(roomAddress).items;
+  const run = line => check(splitBlocks('리베라\n안녕하세요.\n' + line + '\n야, 지민 오빠, 와.'), rules)
+    .results.map(({status, reason}) => [status, reason]);
+  assert.deepEqual(run('볼드릭'), [['hold', '미등록 인물']]);
+  for (const line of ['볼드릭!', '볼드릭이', '볼드릭에게', '리베라아']) {
+    assert.deepEqual(run(line), [['suspect', '등록한 화자·청자의 잘못된 호칭']], line);
+  }
+});
+
+test('인용 앞의 발화 지문은 단독 라벨보다 우선한다', () => {
+  const rules = parseSettings(roomAddress + '\nAI인물: 리베라, 카르시아').items;
+  const run = line => check(splitBlocks('리베라\n' + line + '\n“지민 오빠, 와요.”'), rules)
+    .results.map(({status, reason}) => [status, reason]);
+  assert.deepEqual(run('카르시아가 지민에게 말했다.'), [['clear', '다른 화자']]);
+  assert.deepEqual(run('리베라가 지민에게 말했다.'), [['suspect', '등록한 화자·청자의 잘못된 호칭']]);
+  assert.deepEqual(run('카르시아가 조용히 고개를 돌렸다.'), [['suspect', '등록한 화자·청자의 잘못된 호칭']]);
+  const sameBlock = check(splitBlocks('리베라\n카르시아가 지민에게 말했다. “지민 오빠, 와요.”'), rules);
+  assert.deepEqual(sameBlock.results.map(({status, reason}) => [status, reason]), [['clear', '다른 화자']]);
+});
+
+test('두 단어 미등록 이름 줄은 화자를 바꾸고 문장부호가 붙으면 유지한다', () => {
+  const rules = parseSettings(roomAddress).items;
+  const run = label => check(splitBlocks('리베라\n안녕하세요.\n' + label + '\n야, 지민 오빠, 와.'), rules)
+    .results.map(({status, reason}) => [status, reason]);
+  assert.deepEqual(run('검은 기사'), [['hold', '미등록 인물']]);
+  assert.deepEqual(run('검은 기사!'), [['suspect', '등록한 화자·청자의 잘못된 호칭']]);
+});
+
+test('단독 라벨 뒤에도 등록된 청자 이름과 청자 불명을 구분한다', () => {
+  const rules = parseSettings(roomAddress + '\n호칭 리베라→다온: 다온 씨 / 잘못: 오빠').items;
+  const run = line => check(splitBlocks('리베라\n' + line), rules).results.map(({status, reason}) => [status, reason]);
+  assert.deepEqual(run('지민 오빠, 와요.'), [['suspect', '등록한 화자·청자의 잘못된 호칭'], ['clear', '다른 청자']]);
+  assert.deepEqual(run('오빠, 와요.'), [['hold', '청자 불명'], ['hold', '청자 불명']]);
+});
+
 test('모든 설정 줄, 원문 주석, 전각 콜론과 기존 줄 호환', () => {
   const settings = '# 원문: 동생은 누나라고 부른다.\n별칭 도윤: 윤이\n' + setup +
     '\n금지： 학교，선생\n반영: 누나 / 주제: 호칭, 이름\n등장금지: 금서';
@@ -92,7 +160,23 @@ test('기대 표현과 주제는 해당 블록만 점검, 정상 장면이 충�
   const chat = [user('호칭은?'), ai('오빠'), user('호칭은?'), ai('누나')];
   assert.deepEqual(states(check(chat, items).results), ['hold', 'clear']);
   assert.equal(check([ai('누나')], items).results[0].reason, '주제 미확인');
-  assert.deepEqual(states(inspect('도윤: 오빠, 아니 누나.')), ['suspect', 'clear']);
+  assert.deepEqual(states(inspect('도윤: 오빠, 아니 누나.')), ['hold', 'clear']);
+});
+
+test('금지 호칭 뒤 같은 발화에서 허용 호칭으로 바로 정정하면 금지 호칭을 보류한다', () => {
+  const rules = 'AI인물: 볼드릭\n호칭 볼드릭→지민: 셰프 / 잘못: 짐꾼';
+  const run = text => check(splitBlocks(text), parseSettings(rules).items).results
+    .map(({status, reason, evidence}) => [status, reason, evidence[0].snippet]);
+  const corrected = ['hold', '자기 정정', '짐꾼'];
+  const suspect = ['suspect', '등록한 화자·청자의 잘못된 호칭', '짐꾼'];
+  const expected = ['clear', '기대 호칭 발견', '셰프'];
+  for (const line of ['짐꾼, 아니 셰프', '야, 짐꾼. 아니 셰프.', '“짐꾼, 아니, 셰프님.”', '짐꾼, 아니지 셰프.']) {
+    assert.deepEqual(run(line), [corrected, expected], line);
+  }
+  for (const line of ['짐꾼, 아니 그게', '짐꾼, 아니 그게 셰프', '셰프, 아니 짐꾼', '짐꾼\n아니 셰프',
+    '“짐꾼.” “아니 셰프.”', '짐꾼, 아니 셰프라고 안 부를게.']) {
+    assert.deepEqual(run(line).filter(row => row[2] === '짐꾼'), [suspect], line);
+  }
 });
 
 test('화자·청자 불명, 다른 인물의 소유격, 지문과 직접 대사', () => {
