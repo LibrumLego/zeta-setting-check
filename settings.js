@@ -29,6 +29,17 @@ function parseLine(line) {
     if (forbidden.some(term => words.includes(term))) throw new Error('기대 호칭과 잘못된 호칭이 겹칩니다.');
     return {kind: 'address', speaker, listener, terms: words, forbidden};
   }
+  const relation = /^관계\s+(.+?)\s*→\s*(.+)$/u.exec(key);
+  if (relation) {
+    const speaker = relation[1].trim();
+    const listener = relation[2].trim();
+    if (![speaker, listener].every(isName)) throw new Error('화자와 대상 이름을 화살표로 연결하세요.');
+    const wrong = /^잘못\s*[:：]\s*(.*)$/u.exec(option ?? '');
+    if (option !== undefined && !wrong) throw new Error('관계 줄의 옵션은 / 잘못: 표현입니다.');
+    const forbidden = wrong ? values(wrong[1]) : [];
+    if (forbidden.some(term => words.includes(term))) throw new Error('관계와 잘못된 표현이 겹칩니다.');
+    return {kind: 'relation', speaker, listener, terms: words, forbidden};
+  }
   if (key === '반영') {
     const topic = /^주제\s*[:：]\s*(.*)$/u.exec(option ?? '');
     if (option !== undefined && !topic) throw new Error('반영 줄의 옵션은 / 주제: 표현입니다.');
@@ -101,6 +112,9 @@ export function buildCast(items) {
       register(rule.listener, rule.listener);
       if (!listeners.has(rule.speaker)) listeners.set(rule.speaker, new Set());
       listeners.get(rule.speaker).add(rule.listener);
+    } else if (rule.kind === 'relation') {
+      register(rule.speaker, rule.speaker);
+      register(rule.listener, rule.listener);
     }
   }
   return {names, ai, listeners, players};

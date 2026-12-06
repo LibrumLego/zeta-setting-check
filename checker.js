@@ -134,7 +134,7 @@ function identify(raw, cast) {
   return names?.size ? {name: [...names][0]} : {reason: '미등록 인물'};
 }
 
-function direction(block, context, rule, cast) {
+function resolveSpeaker(block, context, rule, cast) {
   const localPrefix = prefixPattern.exec(context.clause);
   const said = attribution(context.preceding) ?? attribution(context.outsideRight);
   const precedingLabel = context.preceding.endsWith(':') || context.preceding.endsWith('：');
@@ -143,28 +143,35 @@ function direction(block, context, rule, cast) {
   const standalone = !block.speaker && !prefix && !said && block.speakerLabel;
   const speakerRaw = block.speaker || prefix?.[1] || standalone || said?.speaker;
   const speaker = identify(speakerRaw, cast);
-  if (speaker.reason) return ['hold', speaker.reason];
+  if (speaker.reason) return {verdict: ['hold', speaker.reason]};
   if (!speaker.name && context.range) {
     for (const sentence of [context.preceding, context.outsideRight]) {
       const other = subjectsIn(sentence).some(match => {
         const names = cast.names.get(match[1].normalize('NFC'));
         return names && (names.size > 1 || !names.has(rule.speaker));
       });
-      if (other) return ['hold', '화자 불명'];
+      if (other) return {verdict: ['hold', '화자 불명']};
     }
   }
   if (!speaker.name && cast.ai.size === 1) speaker.name = [...cast.ai][0];
-  if (!speaker.name) return ['hold', '화자 불명'];
-  if (speaker.name !== rule.speaker) return ['clear', '다른 화자'];
+  if (!speaker.name) return {verdict: ['hold', '화자 불명']};
+  return {name: speaker.name, localPrefix, said, prefix, standalone};
+}
+
+function direction(block, context, rule, cast) {
+  const resolved = resolveSpeaker(block, context, rule, cast);
+  if (resolved.verdict) return resolved.verdict;
+  const {name, localPrefix, said, prefix, standalone} = resolved;
+  if (name !== rule.speaker) return ['clear', '다른 화자'];
   const namedListener = standalone && precedingWord.exec(context.clause.normalize('NFC'))?.[1];
-  const attributedListener = !localPrefix && (!standalone || identify(said?.speaker, cast).name === speaker.name)
+  const attributedListener = !localPrefix && (!standalone || identify(said?.speaker, cast).name === name)
     ? said?.listener : '';
   const listenerRaw = block.listener || prefix?.[2] ||
     (cast.names.has(namedListener) ? namedListener : '') || attributedListener;
   const listener = identify(listenerRaw, cast);
   if (listener.reason) return ['hold', listener.reason];
-  const targets = cast.listeners.get(speaker.name);
-  if (!listener.name && targets?.size === 1 && (standalone || (cast.ai.size === 1 && cast.ai.has(speaker.name)))) {
+  const targets = cast.listeners.get(name);
+  if (!listener.name && targets?.size === 1 && (standalone || (cast.ai.size === 1 && cast.ai.has(name)))) {
     listener.name = [...targets][0]; // 이 화자에게 설정된 청자가 한 명일 때만 보완한다.
   }
   if (!listener.name) return ['hold', '청자 불명'];
@@ -312,13 +319,21 @@ export function check(messages, items = [], {disabled = []} = {}) {
   const cast = buildCast(active);
   const blocks = prepareBlocks(messages, cast, true);
   const firstLabel = blocks.find(block => block.isSpeakerLabel);
-  const outsideSpeech = blocks.map(block => narrativeOnly(block) ||
+  const narration = blocks.map(narrativeOnly);
+  const outsideSpeech = blocks.map(block => narration[block.index] ||
     (block.index === 0 && firstLabel?.index === 1 && !block.speaker &&
       (firstLabel.adjacent === false || /\S[ \t]+\S/u.test(block.text)) && !/[,，:：.!?…。！？“”"‘’]/u.test(block.text)));
   const results = [];
-  for (const rule of active.filter(item => ['avoid', 'expect', 'address'].includes(item.kind))) {
+  for (const rule of active.filter(item => ['avoid', 'expect', 'address', 'relation'].includes(item.kind))) {
     for (const block of blocks) {
       if (block.role === 'user' || block.isSpeakerLabel) continue;
+      let labelledPlayer = false;
+      if (rule.kind === 'avoid' || rule.kind === 'relation' || rule.kind === 'address') {
+        const speaker = block.speaker || prefixPattern.exec(block.dialogue)?.[1] ||
+          (!block.isNameLikeLine && block.speakerLabel);
+        labelledPlayer = cast.players.has(identify(speaker, cast).name);
+        if (labelledPlayer && (rule.kind !== 'avoid' || !narration[block.index])) continue;
+      }
       const prior = blocks[block.index - 1];
       const previous = prior?.isSpeakerLabel ? undefined : prior;
       const add = (status, reason, ...hits) => {
@@ -330,10 +345,30 @@ export function check(messages, items = [], {disabled = []} = {}) {
         add('hold', 'AI/내 말 미지정');
         continue;
       }
-      if (rule.kind === 'avoid') {
-        const hits = findTerms(block.view, rule.terms);
-        if (!hits.length) add('clear', '등장 금지 표현 미검출');
-        for (const hit of hits) add('suspect', '등장 금지 표현 발견', hit);
+      if (rule.kind === 'avoid' || rule.kind === 'relation') {
+        const hits = findTerms(block.view, rule.kind === 'avoid' ? rule.terms : rule.forbidden);
+        if (rule.kind === 'avoid') {
+          // A player label alone does not establish an AI turn for a no-match card.
+          if (!hits.length && !labelledPlayer) add('clear', '등장 금지 표현 미검출');
+          for (const hit of hits) add('suspect', '등장 금지 표현 발견', hit);
+          continue;
+        }
+        if (!hits.length) {
+          const rawSpeaker = block.speaker || prefixPattern.exec(block.dialogue)?.[1] ||
+            (!block.isNameLikeLine && block.speakerLabel) || attribution(block.dialogue)?.speaker;
+          const identified = identify(rawSpeaker, cast).name || (cast.ai.size === 1 ? [...cast.ai][0] : '');
+          if (identified === rule.speaker) add('clear', '관계 위반 표현 미검출');
+          continue;
+        }
+        const next = blocks[block.index + 1];
+        const nextSpeech = next?.isSpeakerLabel ? undefined : next;
+        for (const hit of hits) {
+          const context = nearHit(block, hit, previous, nextSpeech);
+          const resolved = resolveSpeaker(block, context, rule, cast);
+          if (resolved.verdict) add(resolved.verdict[0], resolved.verdict[1], hit);
+          else if (cast.players.has(resolved.name) || resolved.name !== rule.speaker) continue;
+          else add('suspect', '관계 설정과 어긋난 표현', hit);
+        }
         continue;
       }
       if (rule.kind === 'expect') {
@@ -394,6 +429,11 @@ export function correctionText(row) {
     return '(설정 확인: ' + withParticle(hit.snippet, '은', '는') + ' 이 이야기에 다시 등장하지 않아요.)';
   }
   const expected = row.terms?.[0];
+  if (row.kind === 'relation') {
+    if (!row.speaker || !row.listener || !expected) return '';
+    return '(설정 확인: ' + withParticle(row.speaker, '과', '와') + ' ' +
+      withParticle(row.listener, '은', '는') + ' ' + expected + ' 사이예요.)';
+  }
   if (row.kind !== 'address' || !row.speaker || !row.listener || !expected) return '';
   return '(설정 확인: ' + withParticle(row.speaker, '은', '는') + ' ' + withParticle(row.listener, '을', '를') +
     ' ‘' + withParticle(expected, '’이라고', '’라고') + ' 불러요. 방금 ‘' +
@@ -401,8 +441,8 @@ export function correctionText(row) {
 }
 
 // Use the same label, quotation and stage-direction evidence without indexing the whole excerpt again.
-function* spokenParts(messages, cast) {
-  for (const block of prepareBlocks(messages, cast)) {
+function* spokenParts(blocks, cast) {
+  for (const block of blocks) {
     if (block.role !== 'ai' || block.isSpeakerLabel || block.isNameLikeLine) continue;
     const prefix = prefixPattern.exec(block.dialogue);
     const spans = block.ranges.length
@@ -446,7 +486,7 @@ export function detectRepetitions(messages, items = [], {disabled = []} = {}) {
     const end = offset + last.index + last[0].length;
     evidence.set(block.index, {index: block.index, start, end, snippet: block.text.slice(start, end)});
   }
-  for (const part of spokenParts(messages, cast)) {
+  for (const part of spokenParts(prepareBlocks(messages, cast), cast)) {
     const words = [...part.text.matchAll(/[\p{L}\p{M}\p{N}]+/gu)];
     if (words.reduce((length, word) => length + [...word[0].normalize('NFC')].length, 0) >= 10) {
       record(sentences, words, part);
@@ -459,7 +499,7 @@ export function detectRepetitions(messages, items = [], {disabled = []} = {}) {
   return [...rows(sentences, 'sentence', 2), ...rows(phrases, 'phrase', 3)];
 }
 
-const fillerWords = /^(?:아|어|응|음|오|어머|세상에|맙소사|아이고|어휴|흥|자|아니|아니지|네|예|그래|좋아|정말|진짜|그럼|그런데|그리고|그보다|아무튼|혹시|잠깐|잠시|일단|저기|여기|이쪽|저쪽|야|이봐|뭐|[그이저](?:건|게|거|건가|것)?|마|나|너|하{2,}|헤헤|히히|허허|후후|헤헷|큭|흠|헉)$/u;
+const fillerWords = /^(?:아|어|응|음|오|어머|이야|세상에|맙소사|아이고|어휴|흥|자|아니|아니지|네|예|맞아|그래|좋아|알겠어|정말|진짜|그럼|그런데|그리고|그보다|아무튼|혹시|잠깐|잠시|일단|저기|여기|이쪽|저쪽|야|이봐|뭐|[그이저](?:건|게|거|건가|것)?|마|나|너|하{2,}|헤헤|히히|허허|후후|헤헷|큭|흠|헉)$/u;
 const addressHead = /^\s*([\p{L}]{1,12})(?=[ \t]*[,，!！])/u;
 const callingHead = /^\s*야[,， \t]+([\p{L}]{1,12})(?=[ \t]*(?:[,，.!。！]|$))/u;
 const addressTitle = /(?:^|[\s,，])([\p{L}]{1,10})(?:님|[ \t]+씨)(?=[ \t]*(?:[,，!?！？]|$)|[ \t]+(?:대체|지금|혹시|잠깐)(?=[ \t]|$))/gu;
@@ -467,20 +507,88 @@ const repairHead = /(?:^|[,，])\s*아니(?:지)?[,， \t]+([\p{L}]{1,12})(?=\s*
 const followingRepair = /^[ \t,.，。]+아니(?:지)?[,， \t]+[\p{L}]{1,12}(?:[ \t]+씨)?(?=[ \t]*(?:[,，.!?…。！？]|$))/u;
 const clauseEnding = /(?:이라|이라니|라고|라서|다고|거든|니까|지만|네요|군요|어요|아요|냐)$/u;
 const commonCommands = /^(?:일어나|앉아|멈춰|기다려|따라와|들어와|나가|가자|하자|가봐|해봐)$/u;
+const promisePattern = /(?:^|[\s,，.!?])(?:나를|날|저를|절|나)(?=[\s,，])[^.!?…。！？\r\n]{0,30}?(?:[‘'“"「『]([\p{L}\p{N}_· -]{1,12})[’'”"」』]\s*|([\p{L}\p{N}]{1,12}))이?라고\s*(?:불러|부르)/gu;
+const interrogatives = /^(?:뭐|무엇|어떻게|누구|아무|그렇게|이렇게|저렇게)$/u;
 
 export function recommendAddresses(messages, items = [], {disabled = []} = {}) {
   const active = activeItems(items, disabled);
   const cast = buildCast(active);
   if (cast.players.size !== 1) return [];
   const [listener] = cast.players;
+  const blocks = prepareBlocks(messages, cast);
+  const parts = [...spokenParts(blocks, cast)];
+  const names = new Set(cast.names.keys());
+  for (const block of blocks) {
+    if (block.isNameLikeLine) names.add(block.text.trim().normalize('NFC'));
+  }
+  for (const part of parts) {
+    for (const name of [part.speaker, part.listener]) {
+      if (name) names.add(name.trim().normalize('NFC'));
+    }
+  }
+  const nameCalls = new Set();
+  for (const name of names) {
+    const givenName = /^[가-힣] ?([가-힣]{2})$/u.exec(name)?.[1];
+    for (const form of givenName ? [name, givenName] : [name]) {
+      nameCalls.add(form + '아');
+      nameCalls.add(form + '야');
+    }
+  }
   const excludedBySpeaker = new Map();
   for (const rule of active) {
     if (rule.kind !== 'address' || rule.listener !== listener) continue;
     if (!excludedBySpeaker.has(rule.speaker)) excludedBySpeaker.set(rule.speaker, new Set());
     for (const term of rule.forbidden) excludedBySpeaker.get(rule.speaker).add(term);
   }
+  const promised = [];
+  const promisedKeys = new Set();
+  const resolveValidSpeaker = raw => {
+    const cleaned = raw?.trim().normalize('NFC');
+    if (!cleaned || !/^[\p{L}\p{N}_· -]+$/u.test(cleaned)) return '';
+    const found = cast.names.get(cleaned);
+    if (found?.size > 1) return '';
+    const name = found?.size === 1 ? [...found][0] : cleaned;
+    return cast.players.has(name) ? null : name;
+  };
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i];
+    if (block.isSpeakerLabel) continue;
+    const rawSpeaker = block.speaker || prefixPattern.exec(block.dialogue)?.[1] ||
+      (!block.isNameLikeLine && block.speakerLabel);
+    const isPlayerBlock = block.role === 'user' || identify(rawSpeaker, cast).name === listener;
+    if (!isPlayerBlock) continue;
+    const matches = [...block.text.normalize('NFC').matchAll(promisePattern)];
+    if (!matches.length) continue;
+    let speaker = '';
+    for (let j = i + 1; j < blocks.length; j++) {
+      const next = blocks[j];
+      if (next.role === 'user') break;
+      const candidate = next.isSpeakerLabel || next.isNameLikeLine
+        ? next.text
+        : (next.speaker || prefixPattern.exec(next.dialogue)?.[1] ||
+          attribution(next.dialogue)?.speaker || next.speakerLabel ||
+          (cast.ai.size === 1 ? [...cast.ai][0] : ''));
+      const resolved = resolveValidSpeaker(candidate);
+      if (resolved === null) break;
+      if (resolved) {
+        speaker = resolved;
+        break;
+      }
+    }
+    if (!speaker) continue;
+    for (const match of matches) {
+      const term = (match[1] ?? match[2] ?? '').trim();
+      if (!term || fillerWords.test(term) || interrogatives.test(term) ||
+          cast.names.has(term) || nameCalls.has(term)) continue;
+      const key = speaker + '\0' + term;
+      if (promisedKeys.has(key)) continue;
+      promisedKeys.add(key);
+      promised.push({speaker, listener, term, count: 1, indexes: [block.index], promised: true,
+        line: '호칭 ' + speaker + '→' + listener + ': ' + term});
+    }
+  }
   const speakers = new Map();
-  for (const part of spokenParts(messages, cast)) {
+  for (const part of parts) {
     const {block, speaker, text} = part;
     if (!speaker || !/^[\p{L}\p{N}_· -]+$/u.test(speaker) ||
         (part.listener && identify(part.listener, cast).name !== listener)) continue;
@@ -494,7 +602,7 @@ export function recommendAddresses(messages, items = [], {disabled = []} = {}) {
       const term = match[1].replace(/님$/u, '');
       const position = match.index + match[0].lastIndexOf(match[1]);
       const key = position + ':' + term;
-      if (!term || counted.has(key) || cast.names.has(term) || fillerWords.test(term) ||
+      if (!term || counted.has(key) || cast.names.has(term) || nameCalls.has(term) || fillerWords.test(term) ||
           clauseEnding.test(term) || commonCommands.test(term) ||
           followingRepair.test(remaining.slice(match.index + match[0].length)) ||
           excludedBySpeaker.get(speaker)?.has(term)) continue;
@@ -507,8 +615,11 @@ export function recommendAddresses(messages, items = [], {disabled = []} = {}) {
       row.indexes.add(block.index);
     }
   }
-  return [...speakers.values()].flatMap(terms => [...terms.values()].sort((a, b) => b.count - a.count).slice(0, 2)
+  const frequent = [...speakers.values()].flatMap(terms => [...terms.values()].filter(row => row.count >= 2 &&
+      !promisedKeys.has(row.speaker + '\0' + row.term))
+    .sort((a, b) => b.count - a.count).slice(0, 2)
     .map(({indexes, ...row}) => ({...row, indexes: [...indexes], line: '호칭 ' + row.speaker + '→' + listener + ': ' + row.term})));
+  return [...promised, ...frequent];
 }
 
 // 기존 텍스트 요약 호출용. 팝업의 리포트 기능은 2일차 범위다.

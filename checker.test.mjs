@@ -63,7 +63,7 @@ test('호칭 추천은 플레이어 설정을 요구하고 등록 이름과 제�
   assert.deepEqual(recommendAddresses(blocks, parsed.items.slice(1)), []);
   assert.deepEqual(recommendAddresses(blocks, parsed.items, {disabled: [parsed.items[0].id]}), []);
   assert.deepEqual(recommendAddresses(blocks, parsed.items).map(row => [row.line, row.count]), [
-    ['호칭 리베라→지민: 셰프', 2], ['호칭 리베라→지민: 대장', 1]
+    ['호칭 리베라→지민: 셰프', 2]
   ]);
 });
 
@@ -72,7 +72,7 @@ test('미등록 화자 라벨도 추천하며 정정 전 호칭이나 지시어�
   const blocks = splitBlocks('볼드릭\n짐꾼, 아니 셰프!\n야, 짐꾼. 아니 셰프.\n하하! 봤냐! 일어나!\n대장 씨, 여기예요.\n선생님, 기다리세요.\n아델리아\n부탁드려도 될까요, 셰프님?\n셰프 씨');
   const rows = recommendAddresses(blocks, rules);
   assert.deepEqual(rows.map(row => [row.speaker, row.term, row.count]), [
-    ['볼드릭', '셰프', 2], ['볼드릭', '대장', 1], ['아델리아', '셰프', 2]
+    ['볼드릭', '셰프', 2], ['아델리아', '셰프', 2]
   ]);
   assert.ok(rows.every(row => !parseSettings(row.line).errors.length));
 });
@@ -209,6 +209,23 @@ test('등장 금지는 AI의 부정·회상·인용에서도 검출, 내 말은 
   assert.equal(check([{text: '오빠'}], items).results[0].status, 'hold');
 });
 
+test('등장 금지는 플레이어 라벨·별칭·접두어와 내 말을 건너뛰고 AI의 등장만 판정한다', () => {
+  const {items} = parseSettings('플레이어: 지민\n별칭 지민: 달솔\n등장금지: 권세훈');
+  const blocks = splitBlocks('지민\n권세훈 선배한테도 인사하자.\n권세훈\n권세훈이 자리에 앉았다.\n달솔\n권세훈 선배가 오시면 알려 줘.\n도하나: 권세훈 선배가 오셨어요.\n지민: 권세훈 선배가 보인다.');
+  blocks.push(user('권세훈 선배가 보인다.'));
+  assert.deepEqual(check(blocks, items).results.map(({index, status}) => [index, status]),
+    [[2, 'suspect'], [3, 'suspect'], [6, 'suspect']]);
+});
+
+test('등장 금지는 플레이어 라벨 아래의 대사를 건너뛰고 AI 서술 문단은 검사한다', () => {
+  const {items} = parseSettings('등장금지: 짐꾼, 지민\n플레이어: 지민');
+  const blocks = splitBlocks('지민\n저는 짐꾼이 아니에요.\n약학 마스터. 야영지의 공기가 묘하게 무거워졌다. 떠돌이 짐꾼의 이력이 아니었다.\n지민의 대답에 야영지가 잠시 조용해졌다.');
+  blocks.push(ai('야영지의 공기가 다시 가벼워졌다.'));
+  blocks.push(user('지민의 대답에 야영지가 잠시 조용해졌다.'));
+  assert.deepEqual(check(blocks, items).results.map(({index, status, evidence}) =>
+    [index, status, evidence.map(hit => hit.snippet)]), [[2, 'suspect', ['짐꾼']], [3, 'suspect', ['지민']]]);
+});
+
 test('줄 토글은 그 규칙 또는 인물 근거에만 적용, 앞쪽 주석 삽입에도 유지', () => {
   const {items} = parseSettings(setup);
   const run = disabled => check([ai('오빠!')], parseSettings('# 앞쪽 주석\n' + setup).items, {disabled}).results;
@@ -286,8 +303,30 @@ for (const [spoken, narration] of [
 
 test('호칭 추천은 말머리의 감탄사를 제외하고 실제 호격을 남긴다', () => {
   const items = parseSettings('플레이어: 지민').items;
-  const blocks = splitBlocks('볼드릭\n세상에! 맙소사! 어머! 아이고! 흥! 자, 셰프님, 이쪽이에요.');
+  const blocks = splitBlocks('볼드릭\n세상에! 맙소사! 어머! 아이고! 흥! 자, 셰프님, 이쪽이에요.\n셰프, 여기예요.');
   assert.deepEqual(recommendAddresses(blocks, items).map(row => row.term), ['셰프']);
+});
+
+test('호칭 추천은 말머리의 대답어를 제외하고 실제 호격을 남긴다', () => {
+  const items = parseSettings('플레이어: 지민\nAI인물: 이브').items;
+  for (const reply of ['맞아', '그래', '응', '아니', '좋아', '알겠어']) {
+    const blocks = splitBlocks('이브\n' + reply + ', 여기서 기다릴게.\n' + reply +
+      ', 먼저 갈게.\n셰프님, 준비됐어요?\n셰프, 이쪽을 봐요.');
+    assert.deepEqual(recommendAddresses(blocks, items).map(row => row.term), ['셰프'], reply);
+  }
+});
+
+test('호칭 추천은 반복된 감탄사와 다른 인물의 이름 호격을 제외한다', () => {
+  const items = parseSettings('플레이어: 지민\nAI인물: 이현우').items;
+  const blocks = splitBlocks('권세훈\n이야, 여기 좋다.\n이야, 전망도 좋다.\n하나야, 이쪽이야.\n하나야, 잘 봐.\n이현우야, 이리 와.\n현우야, 먼저 가.\n현우야, 거기 봐.\n하나야, 이제 가자.\n달솔, 이쪽이야.\n달솔님, 거기 봐요.\n도하나\n알겠습니다.');
+  assert.deepEqual(recommendAddresses(blocks, items).map(({term, count}) => [term, count]), [['달솔', 2]]);
+});
+
+test('호칭 추천은 같은 화자와 대상 사이에서 같은 표현이 두 번 나와야 표시한다', () => {
+  const items = parseSettings('플레이어: 지민\nAI인물: 이현우, 도하나').items;
+  const blocks = splitBlocks('이현우→지민: 왔구나!\n도하나→지민: 이유, 말해 봐.\n이현우→지민: 동료, 이쪽이야.\n도하나→지민: 동료, 잘 봐.\n이현우→도하나: 동료, 잠깐.\n이현우→지민: 달솔, 먼저 가.\n이현우→지민: 달솔님, 준비됐어요?');
+  assert.deepEqual(recommendAddresses(blocks, items).map(({speaker, listener, term, count}) =>
+    [speaker, listener, term, count]), [['이현우', '지민', '달솔', 2]]);
 });
 test('화자·청자 불명, 다른 인물의 소유격, 지문과 직접 대사', () => {
   assert.equal(inspect('오빠!', address)[0].reason, '화자 불명');
@@ -558,3 +597,69 @@ for (const [[first, firstExpected], [second, secondExpected]] of [
     }
   });
 }
+
+test('관계 설정 파싱과 오류를 호칭 규칙과 같은 방식으로 검증한다', () => {
+  const ok = parseSettings('# 원문: 둘은 어릴 적 친구다.\n관계 도하나→지민: 소꿉친구 / 잘못: 처음 뵙겠, 누구세요');
+  assert.deepEqual(ok.errors, []);
+  assert.deepEqual(ok.items.map(({kind, speaker, listener, terms, forbidden, source}) =>
+    ({kind, speaker, listener, terms, forbidden, source})), [{
+    kind: 'relation', speaker: '도하나', listener: '지민', terms: ['소꿉친구'],
+    forbidden: ['처음 뵙겠', '누구세요'], source: '둘은 어릴 적 친구다.'
+  }]);
+  const bad = parseSettings('관계 도하나→: 소꿉친구 / 잘못: 누구세요\n관계 도하나→지민: 소꿉친구 / 주제: 관계\n관계 도하나→지민: 소꿉친구 / 잘못: 소꿉친구');
+  assert.deepEqual(bad.errors.map(error => error.line), [1, 2, 3]);
+});
+
+test('관계 설정 점검 · 정상·위반·화자 불명·플레이어 발화 제외와 바로잡기 문구', () => {
+  const rules = parseSettings('플레이어: 지민\nAI인물: 도하나, 권세훈\n관계 도하나→지민: 소꿉친구 / 잘못: 처음 뵙겠, 누구세요').items;
+  const blocks = splitBlocks([
+    '도하나',
+    '오랜만이야, 지민아.',
+    '처음 뵙겠습니다. 누구세요?',
+    '권세훈',
+    '처음 뵙겠습니다.',
+    '지민',
+    '처음 뵙겠습니다.',
+    '지민: 누구세요?'
+  ].join('\n'));
+  blocks.push(user('처음 뵙겠습니다.'));
+  const rows = check(blocks, rules).results;
+  assert.deepEqual(rows.map(({index, status, reason, evidence}) =>
+    [index, status, reason, evidence.map(hit => hit.snippet)]), [
+    [1, 'clear', '관계 위반 표현 미검출', []],
+    [2, 'suspect', '관계 설정과 어긋난 표현', ['처음 뵙겠']],
+    [2, 'suspect', '관계 설정과 어긋난 표현', ['누구세요']]
+  ]);
+  assert.equal(correctionText(rows[1]), '(설정 확인: 도하나와 지민은 소꿉친구 사이예요.)');
+  assert.equal(correctionText(rows[0]), '');
+
+  const unknown = check(splitBlocks('처음 뵙겠습니다.\n오늘 날씨 좋다.'), rules).results;
+  assert.deepEqual(unknown.map(({status, reason, evidence}) => [status, reason, evidence.map(hit => hit.snippet)]), [
+    ['hold', '화자 불명', ['처음 뵙겠']]
+  ]);
+
+  const addressPlayer = check(splitBlocks('지민\n지금 나를 뭐라고 부르기로 했었지?'), parseSettings('플레이어: 지민\n호칭 도하나→지민: 달솔').items).results;
+  assert.deepEqual(addressPlayer, []);
+});
+
+test('대화 속 호칭 약속은 2회 미만이어도 추천 맨 위에 표시하고 플레이어 없이는 추천하지 않는다', () => {
+  const rules = parseSettings('플레이어: 지민').items;
+  const dohana = [
+    user('나를 이름 대신 ‘달솔’이라고 불러 줘.'),
+    ai('도하나'),
+    ai('알겠어. 셰프, 여기 봐.'),
+    ai('셰프님, 잠깐만.'),
+    user('지금 나를 뭐라고 부르기로 했었지?')
+  ];
+  assert.deepEqual(recommendAddresses(dohana, []), []);
+  assert.deepEqual(recommendAddresses(dohana, rules).map(({line, promised}) => [line, Boolean(promised)]), [
+    ['호칭 도하나→지민: 달솔', true],
+    ['호칭 도하나→지민: 셰프', false]
+  ]);
+
+  const senior = splitBlocks('지민\n형, 나 모임에 도착했어. 현우 형은 지금부터 나를 이름 대신 ‘등대’라고 불러줘.\n이현우\n오~ 등대! 왔구나!\n지민\n날 "별빛"이라고 부르세요.\n정선아\n응!');
+  assert.deepEqual(recommendAddresses(senior, rules).map(({line, promised}) => [line, Boolean(promised)]), [
+    ['호칭 이현우→지민: 등대', true],
+    ['호칭 정선아→지민: 별빛', true]
+  ]);
+});

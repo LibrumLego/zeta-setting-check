@@ -3,7 +3,16 @@
   "name": "설정 반영 점검기 for zeta",
   "version": "0.1.0",
   "description": "플롯 설정을 등록하고 선택한 대화에서 어긋난 표현과 그 근거를 확인합니다.",
-  "permissions": ["storage", "contextMenus", "activeTab", "scripting"],
+  "minimum_chrome_version": "116",
+  "permissions": ["storage", "contextMenus", "activeTab", "scripting", "sidePanel"],
+  "host_permissions": ["https://zeta-ai.io/*", "https://frame.pingpong.ai/*"],
   "background": {"service_worker": "background.js", "type": "module"},
-  "action": {"default_popup": "popup.html", "default_title": "설정 반영 점검기"}
+  "action": {"default_title": "설정 반영 점검기"},
+  "side_panel": {"default_path": "popup.html"},
+  "commands": {
+    "check-selection": {
+      "suggested_key": {"default": "Alt+Shift+Z", "mac": "Alt+Shift+Z"},
+      "description": "선택한 대화 설정과 대조"
+    }
+  }
 }
