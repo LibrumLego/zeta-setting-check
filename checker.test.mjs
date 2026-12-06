@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {check, parseSettings, splitBlocks, toReport} from './checker.js';
+import {check, correctionText, detectRepetitions, parseSettings, recommendAddresses, splitBlocks, toReport} from './checker.js';
 
 const address = '호칭 도윤→지수: 누나 / 잘못: 오빠, 형';
 const setup = 'AI인물: 도윤\n' + address;
@@ -14,6 +14,68 @@ function inspect(text, settings = setup) {
 }
 const states = rows => rows.map(row => row.status);
 const suspects = rows => rows.filter(row => row.status === 'suspect');
+
+test('바로잡기 문구는 모순 의심 카드에서만 생성한다', () => {
+  const rules = 'AI인물: 리베라\n호칭 리베라→지민: 셰프 / 잘못: 짐꾼\n등장금지: 마왕';
+  const rows = check(splitBlocks('짐꾼, 이리 와요.\n마왕이 다시 나타났다.\n짐꾼이라고 안 부를게.\n셰프, 이리 와요.'), parseSettings(rules).items).results;
+  assert.deepEqual(rows.map(correctionText).filter(Boolean), [
+    '(설정 확인: 리베라는 지민을 ‘셰프’라고 불러요. 방금 ‘짐꾼’이라고 불렀어요.)',
+    '(설정 확인: 마왕은 이 이야기에 다시 등장하지 않아요.)'
+  ]);
+  assert.equal(correctionText({...suspects(rows)[0], status: 'hold'}), '');
+});
+
+test('정규화한 10자 이상 문장이 서로 다른 AI 블록에 나타나면 원문 위치를 반환한다', () => {
+  const rules = parseSettings('플레이어: 해원\nAI인물: 서진\n별칭 서진: 진이').items;
+  const first = '바다 안개가 짙어지면 등대로 돌아와!';
+  const second = '바다, 안개가  짙어지면 등대로 돌아와.';
+  const blocks = [
+    ai('진이'), ai(first + ' ' + first), user(second), ai('*' + second + '*'), ai('해원'), ai(second), ai('서진'), ai(second)
+  ];
+  assert.deepEqual(detectRepetitions(blocks.slice(0, -1), rules), []);
+  const [result, ...other] = detectRepetitions(blocks, rules);
+  assert.deepEqual(other, []);
+  assert.deepEqual([result.kind, result.text, result.count], ['sentence', '바다 안개가 짙어지면 등대로 돌아와', 2]);
+  assert.deepEqual(result.evidence.map(hit => [hit.index, blocks[hit.index].text.slice(hit.start, hit.end)]),
+    [[1, first.slice(0, -1)], [7, second.slice(0, -1)]]);
+  assert.deepEqual(detectRepetitions([ai('안개가 짙어!'), ai('안개가 짙어.')]), []);
+});
+
+test('네 어절은 두 블록에서 반복해도 보류하고 세 번째 AI 블록에서 표시한다', () => {
+  const phrase = '우선 저 멀리 보이는';
+  const blocks = [ai(phrase + ' 등대로 가자! ' + phrase + ' 항구도 가자.'),
+    ai(phrase + ' 바위를 보렴.'), user(phrase + ' 구름을 봐.'), ai(phrase + ' 낙서를 지워.')];
+  assert.deepEqual(detectRepetitions(blocks.slice(0, 3)), []);
+  const [row] = detectRepetitions(blocks);
+  assert.deepEqual([row.kind, row.text, row.count, row.evidence.map(hit => hit.index)],
+    ['phrase', phrase, 3, [0, 1, 3]]);
+  assert.deepEqual(detectRepetitions([ai(phrase + ' 배는 떠났다.'), ai(phrase + ' 배는 나아갔다.')]), []);
+});
+
+test('호칭 추천은 플레이어 설정을 요구하고 등록 이름과 제삼자 발화를 제외한다', () => {
+  const parsed = parseSettings('# 원문: 호칭 규칙\n플레이어: 지민\nAI인물: 리베라, 볼드릭\n호칭 리베라→지민: 셰프');
+  assert.deepEqual(parsed.errors, []);
+  assert.deepEqual(parsed.items.at(-1).forbidden, []);
+  assert.equal(parsed.items.at(-1).source, '호칭 규칙');
+  assert.equal(parseSettings('플레이어: 지민, 서진').errors.length, 1);
+  const blocks = splitBlocks('리베라\n셰프님, 이리 와요.\n야, 셰프!\n대장!, 이쪽.\n볼드릭님, 안녕하세요.\n리베라→볼드릭: 형님, 이리 와요.\n비밀이라, 좀 궁금하네요.\n아니 그건...\n지민\n선생님, 이리 와요.');
+  blocks.splice(2, 0, user('선생님, 이리 와요.'));
+  assert.deepEqual(recommendAddresses(blocks, parsed.items.slice(1)), []);
+  assert.deepEqual(recommendAddresses(blocks, parsed.items, {disabled: [parsed.items[0].id]}), []);
+  assert.deepEqual(recommendAddresses(blocks, parsed.items).map(row => [row.line, row.count]), [
+    ['호칭 리베라→지민: 셰프', 2], ['호칭 리베라→지민: 대장', 1]
+  ]);
+});
+
+test('미등록 화자 라벨도 추천하며 정정 전 호칭이나 지시어는 제외한다', () => {
+  const rules = parseSettings('플레이어: 지민').items;
+  const blocks = splitBlocks('볼드릭\n짐꾼, 아니 셰프!\n야, 짐꾼. 아니 셰프.\n하하! 봤냐! 일어나!\n대장 씨, 여기예요.\n선생님, 기다리세요.\n아델리아\n부탁드려도 될까요, 셰프님?\n셰프 씨');
+  const rows = recommendAddresses(blocks, rules);
+  assert.deepEqual(rows.map(row => [row.speaker, row.term, row.count]), [
+    ['볼드릭', '셰프', 2], ['볼드릭', '대장', 1], ['아델리아', '셰프', 2]
+  ]);
+  assert.ok(rows.every(row => !parseSettings(row.line).errors.length));
+});
 
 const roomAddress = '호칭 리베라→지민: 지민 씨 / 잘못: 오빠';
 for (const [name, opening, line, index, status, reason, snippet] of [
@@ -40,7 +102,7 @@ test('등록 별칭 라벨은 빈 줄과 지문을 지나 다음 이름형 줄�
   const rules = parseSettings(roomAddress + '\n별칭 리베라: 베라\nAI인물: 볼드릭, 리베라\n등장금지: 베라, 미등록').items;
   const {results, summary} = check(splitBlocks(text), rules);
   assert.deepEqual(results.filter(row => row.kind === 'address').map(({index, status, reason}) => [index, status, reason]), [
-    [1, 'hold', '지문·인물 언급'], [3, 'hold', '미등록 인물'], [5, 'clear', '다른 화자']
+    [3, 'hold', '미등록 인물'], [5, 'clear', '다른 화자']
   ]);
   assert.deepEqual(suspects(results).filter(row => row.kind === 'avoid').map(row => row.evidence[0].snippet), ['미등록']);
   assert.ok(results.every(row => row.index !== 0 && row.index !== 4));
@@ -134,7 +196,7 @@ test('대립쌍 4 · 동일 호칭에서 발화자와 청자 역전', () => {
 test('대립쌍 5 · 한 글자 앞뒤 경계와 조사 전체 검사', () => {
   for (const text of ['형!', '형은', '형이']) assert.deepEqual(states(inspect(text, '등장금지: 형')), ['suspect']);
   for (const text of ['인형!', '형편', '형태', '형이상학']) assert.deepEqual(states(inspect(text, '등장금지: 형')), ['clear']);
-  assert.equal(inspect('형이 왔다.')[0].reason, '지문·인물 언급');
+  assert.deepEqual(inspect('형이 왔다.'), []);
 });
 
 test('등장 금지는 AI의 부정·회상·인용에서도 검출, 내 말은 제외', () => {
@@ -160,25 +222,73 @@ test('기대 표현과 주제는 해당 블록만 점검, 정상 장면이 충�
   const chat = [user('호칭은?'), ai('오빠'), user('호칭은?'), ai('누나')];
   assert.deepEqual(states(check(chat, items).results), ['hold', 'clear']);
   assert.equal(check([ai('누나')], items).results[0].reason, '주제 미확인');
-  assert.deepEqual(states(inspect('도윤: 오빠, 아니 누나.')), ['hold', 'clear']);
+  assert.deepEqual(states(inspect('도윤: 오빠, 아니 누나.')), ['clear']);
 });
 
-test('금지 호칭 뒤 같은 발화에서 허용 호칭으로 바로 정정하면 금지 호칭을 보류한다', () => {
+test('즉시 자기 정정은 두 근거를 묶어 판정하고 뒤의 독립 위반을 검출한다', () => {
   const rules = 'AI인물: 볼드릭\n호칭 볼드릭→지민: 셰프 / 잘못: 짐꾼';
   const run = text => check(splitBlocks(text), parseSettings(rules).items).results
-    .map(({status, reason, evidence}) => [status, reason, evidence[0].snippet]);
-  const corrected = ['hold', '자기 정정', '짐꾼'];
-  const suspect = ['suspect', '등록한 화자·청자의 잘못된 호칭', '짐꾼'];
-  const expected = ['clear', '기대 호칭 발견', '셰프'];
+    .map(({status, reason, evidence}) => [status, reason, evidence.map(hit => hit.snippet)]);
+  const corrected = ['clear', '자기 정정', ['짐꾼', '셰프']];
+  const suspect = ['suspect', '등록한 화자·청자의 잘못된 호칭', ['짐꾼']];
   for (const line of ['짐꾼, 아니 셰프', '야, 짐꾼. 아니 셰프.', '“짐꾼, 아니, 셰프님.”', '짐꾼, 아니지 셰프.']) {
-    assert.deepEqual(run(line), [corrected, expected], line);
+    assert.deepEqual(run(line), [corrected], line);
   }
   for (const line of ['짐꾼, 아니 그게', '짐꾼, 아니 그게 셰프', '셰프, 아니 짐꾼', '짐꾼\n아니 셰프',
-    '“짐꾼.” “아니 셰프.”', '짐꾼, 아니 셰프라고 안 부를게.']) {
-    assert.deepEqual(run(line).filter(row => row[2] === '짐꾼'), [suspect], line);
+    '“짐꾼.” “아니 셰프.”', '짐꾼, 아니 셰프라고 안 부를게.', '짐꾼, 아니 셰프로 일했어요.']) {
+    assert.deepEqual(run(line).filter(row => row[2].includes('짐꾼')), [suspect], line);
   }
+  assert.deepEqual(run('짐꾼, 아니 셰프. 그런데 짐꾼, 여기로 와.'), [corrected, suspect]);
 });
 
+test('첫 라벨 앞 제목과 독립 지문만 호칭 점검에서 제외한다', () => {
+  const rules = 'AI인물: 리베라\n호칭 리베라→지민: 셰프 / 잘못: 짐꾼\n등장금지: 짐꾼';
+  const text = '짐꾼의 귀환\n\n리베라\n리베라는 짐꾼 쪽을 바라봤다.\n리베라는 웃었다. “짐꾼, 와요.”\n리베라는 돌아섰다. 지민 짐꾼, 같이 간다.';
+  const result = check(splitBlocks(text), parseSettings(rules).items).results;
+  assert.deepEqual(result.filter(row => row.kind === 'address').map(row => [row.index, row.status]),
+    [[3, 'suspect'], [4, 'hold']]);
+  assert.deepEqual(suspects(result).filter(row => row.kind === 'avoid').map(row => row.index), [0, 2, 3, 4]);
+  assert.deepEqual(states(inspect('짐꾼, 여기로 와요.', rules).filter(row => row.kind === 'address')), ['suspect']);
+});
+
+test('역할 설명만 빼고 같은 대사의 호격은 검사한다', () => {
+  const rules = 'AI인물: 리베라\n호칭 리베라→지민: 셰프 / 잘못: 짐꾼';
+  for (const text of ['왜 짐꾼으로 끌려온 거죠?', '짐꾼으로 부려 먹고 있었다는 말씀이시군요.']) {
+    assert.deepEqual(inspect(text, rules), [], text);
+  }
+  const text = '짐꾼으로 끌려온 거죠? 짐꾼, 여기로 와요.';
+  const [row, ...other] = inspect(text, rules);
+  assert.deepEqual(other, []);
+  assert.equal(row.status, 'suspect');
+  assert.equal(row.evidence[0].start, text.lastIndexOf('짐꾼'));
+  assert.deepEqual(states(inspect('짐꾼 씨가 꽤 적극적이시네요.', rules)), ['suspect']);
+});
+
+for (const [spoken, narration] of [
+  ['짐꾼아 오늘은 고기가 맛있다.', '볼드릭이 짐꾼을 바라보았다.'],
+  ['이봐 짐꾼 오늘 국은 짜다.', '오늘 국은 짐꾼의 솜씨보다 나았다.'],
+  ['이봐, 짐꾼 오늘 국은 짜다.', '오늘 국은 짐꾼의 솜씨보다 나았다.'],
+  ['짐꾼 씨 오늘은 고기가 맛있다.', '짐꾼 씨는 오늘 수고했다.'],
+  ['어이 짐꾼 오늘은 고기가 맛있다.', '볼드릭이 짐꾼의 솜씨를 확인했다.'],
+  ['짐꾼님 오늘은 고기가 맛있다.', '짐꾼님은 오늘 식사를 준비했다.'],
+  ['야 짐꾼 오늘 국은 짜다.', '볼드릭이 짐꾼에게 국을 건넸다.']
+]) {
+  test('서술형 종결 앞 호격을 구분한다 · ' + spoken, () => {
+    const rules = parseSettings('호칭 볼드릭→지민: 셰프 / 잘못: 짐꾼').items;
+    const run = text => check(splitBlocks('볼드릭\n' + text), rules).results;
+    const [row, ...other] = run(spoken);
+    assert.deepEqual(other, []);
+    assert.equal(row.status, 'suspect');
+    assert.equal(row.evidence[0].snippet, '짐꾼');
+    assert.deepEqual(run(narration), []);
+  });
+}
+
+test('호칭 추천은 말머리의 감탄사를 제외하고 실제 호격을 남긴다', () => {
+  const items = parseSettings('플레이어: 지민').items;
+  const blocks = splitBlocks('볼드릭\n세상에! 맙소사! 어머! 아이고! 흥! 자, 셰프님, 이쪽이에요.');
+  assert.deepEqual(recommendAddresses(blocks, items).map(row => row.term), ['셰프']);
+});
 test('화자·청자 불명, 다른 인물의 소유격, 지문과 직접 대사', () => {
   assert.equal(inspect('오빠!', address)[0].reason, '화자 불명');
   assert.equal(inspect('도윤: 오빠!', address)[0].reason, '청자 불명');
@@ -215,9 +325,8 @@ test('빈 입력과 기존 텍스트 요약 호출', () => {
 });
 
 test('지문·인용 표지와 현재 직접 호칭의 근거 범위', () => {
-  for (const text of ['*도윤은 오빠 쪽을 바라봤다.*', '“오빠”라는 단어가 적혀 있었다.']) {
-    assert.deepEqual(states(inspect(text)), ['hold']);
-  }
+  assert.deepEqual(inspect('*도윤은 오빠 쪽을 바라봤다.*'), []);
+  assert.deepEqual(states(inspect('“오빠”라는 단어가 적혀 있었다.')), ['hold']);
   assert.deepEqual(states(inspect('오빠, 그때 무슨 일이 있었어?')), ['suspect']);
 });
 

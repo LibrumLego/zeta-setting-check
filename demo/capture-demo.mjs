@@ -85,7 +85,7 @@ try {
   await popup.locator('#plot-form button').click();
   await popup.locator('#settings').fill(settings);
   await popup.locator('#save').click();
-  await popup.waitForFunction(() => document.querySelector('#rules').children.length === 4);
+  await popup.waitForFunction(() => document.querySelector('#rules').children.length === 5);
   assert.equal(await popup.locator('#errors').textContent(), '');
   assert.equal(await popup.locator('#settings').inputValue(), settings);
   assert.equal(await popup.locator('#excerpt').inputValue(), excerpt);
@@ -98,22 +98,43 @@ try {
   }
   await popup.locator('#inspect').click();
   const summary = popup.locator('#summary');
-  assert.match(await summary.textContent(), /AI 블록 7개 · 모순 의심 2 · 판단 보류 2 · 충돌 근거 없음 7/u);
+  assert.match(await summary.textContent(), /AI 블록 7개 · 모순 의심 2 · 판단 보류 2 · 충돌 근거 없음 8/u);
   const cards = popup.locator('#results article');
   const address = cards.filter({hasText: '등록한 화자·청자의 잘못된 호칭'});
   const forbidden = cards.filter({hasText: '등장 금지 표현 발견'});
   const negation = cards.filter({hasText: '호칭 행위 부정'});
   const mention = cards.filter({hasText: '인물 언급'});
-  const normal = cards.filter({hasText: '기대 호칭 발견'});
   for (const [card, verdict, evidence] of [[address, '모순 의심', '오빠'], [forbidden, '모순 의심', '라온'],
-    [negation, '판단 보류', '오빠'], [mention, '판단 보류', '오빠'], [normal, '충돌 근거 없음', '누나']]) {
+    [negation, '판단 보류', '오빠'], [mention, '판단 보류', '오빠'],
+    [cards.filter({hasText: '기대 호칭 발견'}).first(), '충돌 근거 없음', '누나']]) {
     assert.equal(await card.locator('strong').textContent(), verdict);
     assert.equal(await card.locator('mark').textContent(), evidence);
   }
-  await popupScreenshot(popup, '03.png', popup.locator('section').last(), normal);
+  const copy = address.getByRole('button', {name: '바로잡기 문구 복사'});
+  assert.equal(await cards.getByRole('button', {name: '바로잡기 문구 복사'}).count(), 2);
+  const normal = cards.filter({hasText: '기대 호칭 발견'}).first();
+  await popupScreenshot(popup, '03.png', popup.locator('section[aria-labelledby="result-title"]'), normal);
   await address.screenshot({path: join(screenshots, '04.png')});
+  await copy.click();
+  await address.getByText('바로잡기 문구를 복사했어요.').waitFor();
+
+  const repeats = popup.locator('#repeat-section');
+  assert.equal(await repeats.locator('mark').textContent(), '불빛이 두 번 깜빡이면 잠깐 멈춰');
+  assert.match(await repeats.textContent(), /2회.*블록 8번, 12번/su);
+  const recommendation = popup.locator('#recommend-section article').filter({hasText: '호칭 서진→해원: 누나'});
+  await popupScreenshot(popup, '05.png', repeats, popup.locator('#recommend-section'));
+  await recommendation.getByRole('button', {name: /설정 입력란에 추가/u}).click();
+  assert.equal(await popup.locator('#settings').inputValue(), settings + '\n호칭 서진→해원: 누나');
+  const savedText = () => popup.evaluate(async () => {
+    const key = 'plot:name:등대의 마지막 교대';
+    return (await chrome.storage.local.get(key))[key].text;
+  });
+  assert.equal(await savedText(), settings);
+  await popup.locator('#save').click();
+  await popup.waitForFunction(() => document.querySelector('#rules').children.length === 6);
+  assert.equal(await savedText(), settings + '\n호칭 서진→해원: 누나');
   assert.deepEqual(errors, []);
-  console.log('demo/screenshots/01~04.png 저장 · AI 블록 7개 · 모순 의심 2 · 판단 보류 2 · 충돌 근거 없음 7');
+  console.log('demo/screenshots/01~05.png 저장 · 모순 의심 2 · 판단 보류 2 · 충돌 근거 없음 8 · 반복 문장 1 · 호칭 추천 확인');
 } finally {
   await browser?.close();
   const resolvedProfile = await realpath(profile);
