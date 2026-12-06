@@ -1,4 +1,4 @@
-import {check, LABELS, parseSettings} from './checker.js';
+import {check, correctionText, detectRepetitions, LABELS, parseSettings, recommendAddresses} from './checker.js';
 import {bindingKey, draftKey, legacyDraftKey, noticeKey, pendingKey, roomKey} from './capture.js';
 import {restoreWorkspace, reviseBlocks, snapshot} from './draft.js';
 
@@ -17,6 +17,7 @@ const templates = {
   '등장 금지': '등장금지: 비속어',
   '별칭': '별칭 도윤: 윤이',
   'AI 인물': 'AI인물: 도윤',
+  '플레이어': '플레이어: 지수',
   '원문': '# 원문: 도윤은 지수를 누나라고 부른다.',
   '반영': '반영: 누나 / 주제: 호칭'
 };
@@ -49,7 +50,7 @@ function validation() {
   $('errors').textContent = errors.map(error => error.line + '줄 · ' + error.reason).join('\n');
   $('save').disabled = saving || !key || !!errors.length || !dirty();
   $('save').textContent = overwriteText === null ? '설정 저장' : '저장본 덮어쓰기';
-  $('inspect').disabled = !key || dirty() || !items.length || !$('excerpt').value.trim();
+  $('inspect').disabled = dirty() || !$('excerpt').value.trim();
 }
 
 function renderRules() {
@@ -142,9 +143,15 @@ async function switchProfile(next) {
   say('선택한 플롯을 열었어요.');
 }
 
-function resetResults() {
+function resetResults(keepRecommendations = false) {
   $('results').replaceChildren();
   $('summary').textContent = '';
+  $('repetitions').replaceChildren();
+  $('repeat-section').hidden = true;
+  if (!keepRecommendations) {
+    $('recommendations').replaceChildren();
+    $('recommend-section').hidden = true;
+  }
 }
 
 function renderBlocks() {
@@ -183,13 +190,18 @@ function paragraph(text) {
   return el('p', {textContent: text});
 }
 
-function evidence(block, hit) {
-  if (!hit) return paragraph(block.text);
-  const from = Math.max(0, hit.start - 30);
-  const to = Math.min(block.text.length, hit.end + 30);
-  return el('p', {}, (from ? '…' : '') + block.text.slice(from, hit.start),
-    el('mark', {textContent: block.text.slice(hit.start, hit.end)}),
-    block.text.slice(hit.end, to) + (to < block.text.length ? '…' : ''));
+function evidence(block, ...hits) {
+  if (!hits.length) return paragraph(block.text);
+  const from = Math.max(0, hits[0].start - 30);
+  const to = Math.min(block.text.length, hits.at(-1).end + 30);
+  const snippet = el('p', {}, from ? '…' : '');
+  let cursor = from;
+  for (const {start, end} of hits) {
+    snippet.append(block.text.slice(cursor, start), el('mark', {textContent: block.text.slice(start, end)}));
+    cursor = end;
+  }
+  snippet.append(block.text.slice(cursor, to) + (to < block.text.length ? '…' : ''));
+  return snippet;
 }
 
 function assignPeople(card, block) {
@@ -209,25 +221,88 @@ function assignPeople(card, block) {
   card.append(box);
 }
 
+function editSettings(keepRecommendations = false) {
+  overwriteText = null;
+  if (!dirty()) settingsBase = profile.text;
+  inspected = false;
+  remember();
+  resetResults(keepRecommendations);
+  validation();
+}
+
+function appendSetting(line, recommendation = false) {
+  const field = $('settings');
+  if (recommendation && field.value.split(/\r?\n/u).some(value => value.trim() === line)) {
+    say('같은 호칭 줄이 설정에 있어요.');
+    return;
+  }
+  field.value += (field.value && !field.value.endsWith('\n') ? '\n' : '') + line;
+  editSettings(recommendation);
+  field.focus();
+  if (recommendation) say('추천을 입력란에 추가했어요. 설정 저장을 눌러 반영하세요.');
+}
+
+function copyCorrection(card, text) {
+  const button = el('button', {type: 'button', textContent: '바로잡기 문구 복사'});
+  const feedback = el('small', {role: 'status'});
+  button.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      feedback.textContent = '바로잡기 문구를 복사했어요.';
+    } catch {
+      feedback.textContent = '클립보드에 복사하지 못했어요.';
+    }
+  });
+  card.append(button, feedback);
+}
+
+const blockNumbers = indexes => indexes.map(index => (index + 1) + '번').join(', ');
+
+function renderDialogueNotes(options) {
+  const repeats = detectRepetitions(blocks, items, options);
+  $('repeat-section').hidden = false;
+  $('repetitions').replaceChildren(...(repeats.length ? repeats.map(row => {
+    const [first] = row.evidence;
+    return el('article', {}, el('strong', {textContent: (row.kind === 'sentence' ? '문장' : '네 어절') + ' · ' + row.count + '회'}),
+      el('small', {textContent: '블록 ' + blockNumbers(row.evidence.map(hit => hit.index))}), evidence(blocks[first.index], first));
+  }) : [paragraph('기준을 충족한 반복 표현이 없어요.')]));
+
+  const recommended = recommendAddresses(blocks, items, options);
+  $('recommend-section').hidden = !recommended.length;
+  $('recommendations').replaceChildren(...recommended.map(row => {
+    const button = el('button', {type: 'button', textContent: '설정 입력란에 추가'});
+    button.setAttribute('aria-label', row.line + ' 설정 입력란에 추가');
+    button.addEventListener('click', () => {
+      if (!saving) appendSetting(row.line, true);
+    });
+    return el('article', {}, el('strong', {textContent: row.line}),
+      el('small', {textContent: row.count + '회 · 블록 ' + blockNumbers(row.indexes)}), button);
+  }));
+}
+
 function renderResults() {
   if (dirty()) return;
-  const {results, summary} = check(blocks, items, {disabled: profile.disabled});
+  const options = {disabled: profile.disabled};
+  const {results, summary} = check(blocks, items, options);
   $('summary').textContent = 'AI 블록 ' + summary.aiMessages + '개 · ' +
     Object.entries(LABELS).map(([value, label]) => label + ' ' + summary[value]).join(' · ');
   const order = {suspect: 0, hold: 1, clear: 2};
   const nodes = results.sort((a, b) => order[a.status] - order[b.status]).map(row => {
     const block = blocks[row.index];
-    const [hit] = row.evidence;
     const card = el('article', {}, el('strong', {textContent: LABELS[row.status]}),
       paragraph(row.reason), el('small', {textContent: '설정 ' + row.line + '줄 · ' + row.label}));
     if (row.source) card.append(paragraph('원문 · ' + row.source));
-    const location = hit ? ' · 문자 위치 ' + (hit.start + 1) + '–' + hit.end : '';
-    card.append(el('small', {textContent: '선택 구간 ' + (row.index + 1) + '번 블록' + location}), evidence(block, hit));
+    const locations = row.evidence.map(hit => (hit.start + 1) + '–' + hit.end);
+    const location = locations.length ? ' · 문자 위치 ' + locations.join(', ') : '';
+    card.append(el('small', {textContent: '선택 구간 ' + (row.index + 1) + '번 블록' + location}), evidence(block, ...row.evidence));
     card.dataset.verdict = row.status;
+    const correction = correctionText(row);
+    if (correction) copyCorrection(card, correction);
     if (row.status === 'hold' && /화자|청자|별칭|인물 불명|미등록 인물/u.test(row.reason)) assignPeople(card, block);
     return card;
   });
   $('results').replaceChildren(...nodes);
+  renderDialogueNotes(options);
 }
 
 async function init() {
@@ -256,12 +331,7 @@ async function init() {
   }
   for (const [label, line] of Object.entries(templates)) {
     const button = el('button', {type: 'button', textContent: label});
-    button.addEventListener('click', () => {
-      const field = $('settings');
-      field.value += (field.value && !field.value.endsWith('\n') ? '\n' : '') + line;
-      field.dispatchEvent(new Event('input'));
-      field.focus();
-    });
+    button.addEventListener('click', () => appendSetting(line));
     $('templates').append(button);
   }
   $('plots').addEventListener('change', () => switchProfile($('plots').value));
@@ -277,14 +347,7 @@ async function init() {
     await switchProfile(next);
     $('name').value = '';
   });
-  $('settings').addEventListener('input', () => {
-    overwriteText = null;
-    if (!dirty()) settingsBase = profile.text;
-    inspected = false;
-    remember();
-    resetResults();
-    validation();
-  });
+  $('settings').addEventListener('input', () => editSettings());
   $('save').addEventListener('click', () => {
     const parsed = parseSettings($('settings').value);
     if (parsed.errors.length) return;

@@ -17,15 +17,15 @@ function parseLine(line) {
   const parts = head[2].split('/').map(part => part.trim());
   const [main, option] = parts;
   if (parts.length > 2) throw new Error('한 줄에는 옵션 하나만 쓸 수 있어요.');
-  const words = values(main, key.startsWith('별칭 ') || key === 'AI인물');
+  const words = values(main, key.startsWith('별칭 ') || key === 'AI인물' || key === '플레이어');
   const address = /^호칭\s+(.+?)\s*→\s*(.+)$/u.exec(key);
   if (address) {
     const speaker = address[1].trim();
     const listener = address[2].trim();
     if (![speaker, listener].every(isName)) throw new Error('화자와 청자 이름을 화살표로 연결하세요.');
     const wrong = /^잘못\s*[:：]\s*(.*)$/u.exec(option ?? '');
-    if (!wrong) throw new Error('호칭 줄에 / 잘못: 표현을 적으세요.');
-    const forbidden = values(wrong[1]);
+    if (option !== undefined && !wrong) throw new Error('호칭 줄의 옵션은 / 잘못: 표현입니다.');
+    const forbidden = wrong ? values(wrong[1]) : [];
     if (forbidden.some(term => words.includes(term))) throw new Error('기대 호칭과 잘못된 호칭이 겹칩니다.');
     return {kind: 'address', speaker, listener, terms: words, forbidden};
   }
@@ -37,6 +37,10 @@ function parseLine(line) {
   if (option !== undefined) throw new Error('이 종류는 / 옵션을 쓰지 않아요.');
   if (key === '등장금지' || key === '금지') return {kind: 'avoid', terms: words};
   if (key === 'AI인물') return {kind: 'cast', names: words};
+  if (key === '플레이어') {
+    if (words.length !== 1) throw new Error('플레이어 이름은 한 명만 적으세요.');
+    return {kind: 'player', name: words[0]};
+  }
   const alias = /^별칭\s+(.+)$/u.exec(key);
   if (alias && isName(alias[1])) return {kind: 'alias', name: alias[1], names: words};
   throw new Error('지원하지 않는 설정 종류예요. 줄 틀을 확인하세요.');
@@ -61,7 +65,7 @@ export function parseSettings(text) {
       const rule = parseLine(label.normalize('NFC'));
       const count = (counts.get(label) ?? 0) + 1;
       counts.set(label, count);
-      const directive = rule.kind === 'cast' || rule.kind === 'alias';
+      const directive = ['cast', 'alias', 'player'].includes(rule.kind);
       items.push({...rule, label, line: index + 1, id: JSON.stringify([label, count]), source: directive ? '' : source});
       if (!directive) source = '';
     } catch (error) {
@@ -74,6 +78,7 @@ export function parseSettings(text) {
 export function buildCast(items) {
   const names = new Map();
   const ai = new Set();
+  const players = new Set();
   const listeners = new Map();
   function register(surface, name) {
     if (!names.has(surface)) names.set(surface, new Set());
@@ -85,6 +90,9 @@ export function buildCast(items) {
         ai.add(name);
         register(name, name);
       }
+    } else if (rule.kind === 'player') {
+      players.add(rule.name);
+      register(rule.name, rule.name);
     } else if (rule.kind === 'alias') {
       register(rule.name, rule.name);
       for (const alias of rule.names) register(alias, rule.name);
@@ -95,5 +103,5 @@ export function buildCast(items) {
       listeners.get(rule.speaker).add(rule.listener);
     }
   }
-  return {names, ai, listeners};
+  return {names, ai, listeners, players};
 }
