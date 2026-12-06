@@ -26,6 +26,7 @@ const readableReasons = {
   '등록한 화자·청자의 잘못된 호칭': '설정과 다른 호칭을 사용했어요.',
   '관계 설정과 어긋난 표현': '설정한 관계와 어긋나는 표현이 나왔어요.',
   '등장 금지 표현 발견': '등장 금지로 등록한 표현이 나왔어요.',
+  '등장 금지 인물이 말함': '등장 금지로 등록한 인물이 직접 말했어요.',
   '호칭 행위 부정': '이 호칭을 쓰지 않겠다고 말했어요.',
   '인물 언급': '인물을 언급했고 직접 부르는 말인지 판단하기 어려워요.',
   '기대 호칭 발견': '설정에 맞는 호칭을 사용했어요.'
@@ -499,8 +500,9 @@ function renderResults() {
   const order = {suspect: 0, hold: 1, clear: 2};
   const makeCard = row => {
     const block = blocks[row.index];
+    const evidenceBlock = blocks[row.evidence[0]?.index ?? row.index] ?? block;
     const card = el('article', {tabIndex: -1}, el('strong', {className: 'verdict-tag', textContent: LABELS[row.status]}),
-      paragraph(readableReasons[row.reason] ?? row.reason), evidence(block, ...row.evidence));
+      paragraph(readableReasons[row.reason] ?? row.reason), evidence(evidenceBlock, ...row.evidence));
     card.dataset.resultKey = JSON.stringify([row.id, row.index, row.evidence[0]?.start]);
     if (row.source) card.append(el('small', {textContent: '설정 원문 · ' + row.source}));
     if (row.kind === 'avoid') card.append(el('small', {textContent: '퇴장한 뒤의 대화만 선택해 점검하세요'}));
