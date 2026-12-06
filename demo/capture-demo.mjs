@@ -111,14 +111,14 @@ try {
   });
   await popup.waitForFunction(async () => (await chrome.storage.local.get('plot:name:등대의 마지막 교대'))['plot:name:등대의 마지막 교대']?.text === '플레이어: 해원');
   await popup.locator('[data-step="2"][aria-current="step"]').waitFor();
-  await popup.getByText('호칭 추가', {exact: true}).click();
+  await popup.locator('summary', {hasText: '호칭 추가'}).click();
   await popup.locator('#address-speaker').fill('서진');
   assert.equal(await popup.locator('#address-listener').inputValue(), '해원');
   await popup.locator('#address-expected').fill('누나');
   await popup.locator('#address-forbidden').fill('오빠');
   await popup.getByRole('button', {name: '호칭 저장'}).click();
   await popup.waitForFunction(() => document.querySelector('#rules').children.length === 2);
-  await popup.getByText('등장 금지 인물 추가', {exact: true}).click();
+  await popup.locator('summary', {hasText: '등장 금지 인물 추가'}).click();
   await popup.locator('#avoid-form').getByText('퇴장한 뒤의 대화만 선택해 점검하세요').waitFor();
   await popup.locator('#avoid-name').fill('라온');
   await popup.getByRole('button', {name: '등장 금지 저장'}).click();

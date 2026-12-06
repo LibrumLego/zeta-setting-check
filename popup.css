@@ -58,11 +58,11 @@ fieldset:disabled button { opacity: 1; }
 .panel-header { padding: 16px 14px 13px; border-bottom: 1px solid var(--line); }
 .header-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .help-btn {
-  min-height: 28px;
-  width: 28px;
+  min-height: 40px;
+  width: 40px;
   padding: 0;
   border-radius: 50%;
-  font-size: 13px;
+  font-size: 16px;
   color: var(--accent);
 }
 .help-card {
